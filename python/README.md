@@ -1,21 +1,74 @@
-# Metricsis Python SDK
+# Metricsis for Python
 
-Send events to a Metricsis project from a script, a daemon or an ERP integration.
-Python 3.9 or later, no dependencies (standard library only).
-
-```python
-from metricsis import MetricsisClient
-
-client = MetricsisClient(api_key="mts_k_...")  # a project's API key
-client.track("order_placed", device_id="erp-system", payload={"order_id": "ORD-123"})
-client.close()  # sends what is still buffered
-```
+Send events from a script, a service or an ERP integration to [Metricsis](https://metricsis.com).
+Python 3.9 or later, no dependencies.
 
 ```
 pip install metricsis
 ```
 
-The guide is at https://metricsis.com/docs/sdk-python/.
+Create an API key in the [console](https://app.metricsis.com) under **Settings > API Keys**. The
+[free plan](https://metricsis.com/pricing/) is enough to start.
+
+```python
+import os
+from metricsis import MetricsisClient
+
+client = MetricsisClient(api_key=os.environ["METRICSIS_API_KEY"])
+client.track("order_placed", device_id="erp-system", payload={"order_id": "ORD-123"})
+client.close()  # when the program ends: sends what is still waiting
+```
+
+Open the **Events** page in the console: the event is there within seconds.
+
+[Guide](https://metricsis.com/docs/sdk-python/) ·
+[Source](https://github.com/metricsis/metricsis-sdk/tree/main/python)
+
+## Examples
+
+```python
+# Closes by itself at the end of the block
+with MetricsisClient(api_key=KEY) as client:
+    for order in new_orders:
+        client.track("order_placed", device_id="erp-system", payload={"order_id": order.id})
+
+# Something that happened earlier
+client.track("invoice_paid", device_id="billing", payload={"invoice": "INV-9"}, event_time=paid_at)
+
+# A batch job that must know whether the events arrived
+from metricsis import MetricsisRetryableError
+
+try:
+    client.flush()
+except MetricsisRetryableError as error:
+    print("not delivered:", error)
+```
+
+## Set it up with an AI assistant
+
+Open your project in your coding assistant, copy this prompt and paste it:
+
+```text
+Add Metricsis event tracking to this Python project with the PyPI package metricsis.
+Read the guide first: https://metricsis.com/docs/sdk-python/
+
+1. Install the package the way this project manages its dependencies. It needs Python 3.9.
+2. Create one client for the whole application:
+   MetricsisClient(api_key=os.environ["METRICSIS_API_KEY"]),
+   then client.track(event_type, device_id=..., payload={...}).
+3. Call client.close() where the application stops, or use the client in a with block.
+4. Suggest 3 to 5 events that matter in this project. Wait for my answer, then add them.
+5. Send one test event and tell me how to find it on the Events page of the console.
+
+Rules:
+- Never write the API key into code, a commit, a log or a URL. Read it from the
+  METRICSIS_API_KEY environment variable and tell me where to set it.
+- Event types use only A-Z a-z 0-9 _ . - (for example order_placed), at most 100 characters.
+- The payload is one JSON object. Do not use the keys _seq and _boot_id, and do not put
+  passwords or card data in it.
+- track() does not wait for the network and does not throw. Do not add your own retry or queue.
+- Use only the functions in the guide. If something is missing there, ask me, do not guess.
+```
 
 ## What it does
 
@@ -210,12 +263,7 @@ To turn it off completely, so that no extra request is made:
 client = MetricsisClient(api_key=KEY, unit_creation_notice=False)
 ```
 
-## Tests
+## Help
 
-```
-cd python/tests
-python3 -m unittest discover -s . -p "test_*.py"
-```
-
-The files in `contract/` are the behaviour shared by every Metricsis SDK; the tests read
-them, so a change there breaks this SDK's build.
+Open an [issue](https://github.com/metricsis/metricsis-sdk/issues) or write to
+hello@metricsis.com. Never put an API key in an issue.

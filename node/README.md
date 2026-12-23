@@ -1,26 +1,75 @@
-# Metricsis Node.js SDK
+# Metricsis for Node.js
 
-Send events to a Metricsis project from a script, a service or a cron job. Node.js 20 or
-later, no runtime dependencies (`node:http` and `node:https` only). Ships ES modules and
-CommonJS, with types.
-
-```js
-import { Metricsis } from "@metricsis/node";
-
-const metricsis = new Metricsis({ apiKey: process.env.METRICSIS_API_KEY }); // a project's key
-metricsis.track("order_placed", "erp-system", { order_id: "ORD-123" });
-await metricsis.shutdown(); // sends what is still buffered
-```
-
-```js
-const { Metricsis } = require("@metricsis/node"); // CommonJS
-```
+Send events from a service, a script or a cron job to [Metricsis](https://metricsis.com). Node.js
+20 or later, no dependencies, ES modules and CommonJS, with TypeScript types.
 
 ```
 npm install @metricsis/node
 ```
 
-The guide is at https://metricsis.com/docs/sdk-node/.
+Create an API key in the [console](https://app.metricsis.com) under **Settings > API Keys**. The
+[free plan](https://metricsis.com/pricing/) is enough to start.
+
+```js
+import { Metricsis } from "@metricsis/node"; // or: const { Metricsis } = require("@metricsis/node")
+
+const metricsis = new Metricsis({ apiKey: process.env.METRICSIS_API_KEY });
+
+metricsis.track("order_placed", "web-shop", { order_id: "ORD-123", total: 59.7 });
+
+await metricsis.shutdown(); // when the program ends: sends what is still waiting
+```
+
+Open the **Events** page in the console: the event is there within seconds.
+
+[Guide](https://metricsis.com/docs/sdk-node/) ·
+[Source](https://github.com/metricsis/metricsis-sdk/tree/main/node)
+
+## Examples
+
+```js
+// A service: one client for the whole process, closed when it stops
+process.on("SIGTERM", async () => {
+  await metricsis.shutdown();
+  process.exit(0);
+});
+
+// Something that happened earlier
+metricsis.track("invoice_paid", "billing", { invoice: "INV-9" }, { eventTime: new Date(paidAt) });
+
+// A batch job that must know whether the events arrived
+try {
+  await metricsis.flush();
+} catch (error) {
+  console.error("not delivered:", error.message);
+}
+```
+
+## Set it up with an AI assistant
+
+Open your project in your coding assistant, copy this prompt and paste it:
+
+```text
+Add Metricsis event tracking to this Node.js project with the npm package @metricsis/node.
+Read the guide first: https://metricsis.com/docs/sdk-node/
+
+1. Install the package with the package manager this project already uses. It needs Node.js 20.
+2. Create one client in one module and import it where it is needed:
+   new Metricsis({ apiKey: process.env.METRICSIS_API_KEY }),
+   then metricsis.track(eventType, deviceId, payload).
+3. Call await metricsis.shutdown() where the process stops (SIGTERM, the end of a script).
+4. Suggest 3 to 5 events that matter in this project. Wait for my answer, then add them.
+5. Send one test event and tell me how to find it on the Events page of the console.
+
+Rules:
+- Never write the API key into code, a commit, a log or a URL. Read it from the
+  METRICSIS_API_KEY environment variable and tell me where to set it.
+- Event types use only A-Z a-z 0-9 _ . - (for example order_placed), at most 100 characters.
+- The payload is one JSON object. Do not use the keys _seq and _boot_id, and do not put
+  passwords or card data in it.
+- track() does not wait for the network and does not throw. Do not add your own retry or queue.
+- Use only the functions in the guide. If something is missing there, ask me, do not guess.
+```
 
 ## What it does
 
@@ -232,13 +281,7 @@ The default logger prints only warnings and errors, so pass a `logger` with an `
 method to see the line. To turn the notice off completely, pass `unitCreationNotice: false`:
 no such request is made. `logger: null` also asks nothing, because nobody could read the line.
 
-## Tests
+## Help
 
-```
-cd node
-npm install
-npm test
-```
-
-The files in `contract/` are the behaviour shared by every Metricsis SDK; the tests read them,
-so a change there breaks this SDK's build.
+Open an [issue](https://github.com/metricsis/metricsis-sdk/issues) or write to
+hello@metricsis.com. Never put an API key in an issue.

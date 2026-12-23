@@ -58,7 +58,7 @@ class Tracking(unittest.TestCase):
         sent = transport.events_sent()
         self.assertEqual([e["event_type"] for e in sent], ["sdk_session_start", "reading"])
         session = sent[0]["payload"]
-        self.assertEqual(session["sdk"], {"name": "metricsis-python", "version": "0.2.0"})
+        self.assertEqual(session["sdk"], {"name": "metricsis-python", "version": "0.2.1"})
         self.assertEqual(session["_seq"], 0)
         self.assertEqual(sent[1]["payload"]["_seq"], 1)
         self.assertEqual(sent[0]["payload"]["_boot_id"], sent[1]["payload"]["_boot_id"])

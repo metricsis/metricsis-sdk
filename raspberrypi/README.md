@@ -1,4 +1,4 @@
-# Metricsis for the Raspberry Pi
+# Metricsis for Raspberry Pi
 
 Send events from a Raspberry Pi, or any Linux device that runs Python 3.9 or
 later, to a Metricsis project. It is the [Python SDK](https://pypi.org/project/metricsis/) plus
@@ -63,7 +63,35 @@ three hours. When the month's events are used up the platform answers 402, the
 client's state becomes `paused_plan`, it logs the platform's message once and
 tries again an hour later.
 
-### The first three problems
+## Set it up with an AI assistant
+
+Open your project in your coding assistant on the Pi, or on the computer you write its code on, copy this prompt and paste it:
+
+```text
+Send readings from this Raspberry Pi to Metricsis with the PyPI package metricsis-raspberrypi.
+Read the guide first: https://metricsis.com/docs/raspberry-pi/
+
+1. Create a virtual environment and install the package in it.
+2. Ask me which sensor I use and how it is connected, and how often to read it.
+3. Write one script with one client:
+   DeviceClient(api_key=os.environ["METRICSIS_API_KEY"], queue_dir=...),
+   then client.track(event_type, {...}) for each reading, and client.close() when it stops.
+   queue_dir must be a directory of its own that only this user can write to.
+4. Send one test event and tell me how to find it on the Events page of the console.
+5. When it works, set it up as a systemd service, with the key in an environment file that only
+   root can read, as the guide shows.
+
+Rules:
+- Never write the API key into code, a commit, a log or a URL. Read it from the
+  METRICSIS_API_KEY environment variable and tell me where to set it.
+- Event types use only A-Z a-z 0-9 _ . - (for example order_placed), at most 100 characters.
+- The payload is one JSON object. Do not use the keys _seq and _boot_id, and do not put
+  passwords or card data in it.
+- track() does not wait for the network and does not throw. Do not add your own retry or queue.
+- Use only the functions in the guide. If something is missing there, ask me, do not guess.
+```
+
+## The first three problems
 
 | What you see | Why | What to do |
 |---|---|---|
@@ -376,9 +404,7 @@ per event, never the key, never a payload. A problem that repeats (a failing
 send, a full queue) is logged at most once a minute; a refusal (a halted key,
 a used up quota) once per state change.
 
-## Tests
+## Help
 
-```sh
-cd raspberrypi/tests
-python3 -m unittest discover -s . -p "test_*.py"     # the MQTT tests need paho-mqtt
-```
+Open an [issue](https://github.com/metricsis/metricsis-sdk/issues) or write to
+hello@metricsis.com. Never put an API key in an issue.

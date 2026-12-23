@@ -1,23 +1,79 @@
-# Metricsis JavaScript SDK (browser)
+# Metricsis for websites
 
-Send events to a Metricsis project from a web page. Under 12 KB gzip, no dependencies, ES
-modules and CommonJS, with types. It needs `fetch`, so it also runs in Node 18 and later, but
-a server should use `@metricsis/node` (it has a spill file and drains when the process
-ends).
-
-```js
-import { Metricsis } from "@metricsis/sdk";
-
-const metricsis = new Metricsis({ apiKey: "mts_k_..." }); // a project's ingest key
-metricsis.track("page_view", "web-app", { page: location.pathname });
-```
+Send events from a web page to [Metricsis](https://metricsis.com). Under 12 KB gzip, no
+dependencies, with TypeScript types.
 
 ```
 npm install @metricsis/sdk
 ```
 
+Create an API key in the [console](https://app.metricsis.com) under **Settings > API Keys**. The
+[free plan](https://metricsis.com/pricing/) is enough to start.
+
+```js
+import { Metricsis } from "@metricsis/sdk";
+
+const metricsis = new Metricsis({ apiKey: "mts_k_..." });
+
+metricsis.track("page_view", "web-shop", { page: location.pathname });
+```
+
+Open the **Events** page in the console: the event is there within seconds.
+
+[Guide](https://metricsis.com/docs/sdk-js/) ·
+[Source](https://github.com/metricsis/metricsis-sdk/tree/main/js)
+
+## Examples
+
+```js
+// A click
+document.querySelector("#buy").addEventListener("click", () => {
+  metricsis.track("add_to_cart", "web-shop", { sku: "A-100", price: 19.9 });
+});
+
+// A visitor who does not want to be tracked
+metricsis.optOut();
+```
+
+To know when an event was refused, pass a function when you create the client:
+
+```js
+const metricsis = new Metricsis({
+  apiKey: "mts_k_...",
+  onEventRejected: (event, error) => console.warn(error.code, error.message),
+});
+```
+
 Without a bundler, serve the package's `dist/metricsis.min.mjs` from your own site and load it
-with `<script type="module">`. The guide is at https://metricsis.com/docs/sdk-js/.
+with `<script type="module">`. On a server, use
+[`@metricsis/node`](https://www.npmjs.com/package/@metricsis/node).
+
+## Set it up with an AI assistant
+
+Open your project in your coding assistant, copy this prompt and paste it:
+
+```text
+Add Metricsis event tracking to this website with the npm package @metricsis/sdk.
+Read the guide first: https://metricsis.com/docs/sdk-js/
+
+1. Install the package with the package manager this project already uses.
+2. Create one client in one module and import it where it is needed:
+   new Metricsis({ apiKey }), then metricsis.track(eventType, deviceId, payload).
+   Run it only in the browser, not during server rendering.
+3. Suggest 3 to 5 events that matter on this site. Wait for my answer, then add them.
+4. If the site asks for cookie or tracking consent, call optOut() and optIn() from it.
+5. Send one test event and tell me how to find it on the Events page of the console.
+
+Rules:
+- Never write the API key into code, a commit, a log or a URL. Read it from this
+  project's build setting for public values. The key is visible in a web page, so use one that
+  only this site uses, and remind me to list the site's origin on it in the console.
+- Event types use only A-Z a-z 0-9 _ . - (for example order_placed), at most 100 characters.
+- The payload is one JSON object. Do not use the keys _seq and _boot_id, and do not put
+  passwords or card data in it.
+- track() does not wait for the network and does not throw. Do not add your own retry or queue.
+- Use only the functions in the guide. If something is missing there, ask me, do not guess.
+```
 
 ## The API key in a browser is public
 
@@ -39,17 +95,14 @@ The SDK keeps the key in a private field, so it is not in `console.log(client)`,
 the `X-API-Key` header, sends no cookies and no referrer with it, and follows no redirect with
 it.
 
-### Allowed origins (CORS)
+### Allowed websites (CORS)
 
-A browser only lets a page read the platform's answer when the platform allows the page's
-origin. The platform's allowed origins are a deployment setting (`cors.allowed_origins`,
-`MTS_CORS_ALLOWED_ORIGINS`). A page on an origin that is not in that list can not read any
-answer: every send fails as "The request failed (network, CORS or certificate)" and the SDK
-keeps the events. Since 2026-11-20 each API key has its own list of allowed origins (the
-console's API keys screen, or `PUT /v1/tenants/me/apikeys/{id}/allowed_origins`): put your
-site's origin on the key it uses, for example `https://shop.example.com`. A page on an
-origin the key does not list is refused with 403 `AUTH_ORIGIN_NOT_ALLOWED`, which the SDK
-reports as a refused send. A key with no list works only from the platform's own setting.
+A browser lets a page read the platform's answer only when the platform allows the page's origin.
+Each API key has its own list. In the console, open **Settings > API Keys > Allowed websites** and
+add your site, for example `https://shop.example.com`. A page on an origin the key does not list is refused with
+403 `AUTH_ORIGIN_NOT_ALLOWED`, which the library reports as a refused send. When the page cannot
+read the answer at all, every send fails as "The request failed (network, CORS or certificate)"
+and the events are kept.
 
 ## What it does
 
@@ -226,13 +279,7 @@ is the only reference; `stats().clockSource` is `device` before a measurement an
 one. A page on an origin the platform does not list in its CORS settings gets no answer from the
 check either, as from any other request.
 
-## Tests
+## Help
 
-```
-cd js
-npm install
-npm test
-```
-
-The files in `contract/` are the behaviour shared by every Metricsis SDK; the tests read them,
-so a change there breaks this SDK's build.
+Open an [issue](https://github.com/metricsis/metricsis-sdk/issues) or write to
+hello@metricsis.com. Never put an API key in an issue.
