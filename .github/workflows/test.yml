@@ -27,7 +27,8 @@ jobs:
       - run: npm ci && npm run build && node --test --test-concurrency=1 tests/*.test.mjs
         working-directory: node
   python:
-    runs-on: ubuntu-latest
+    # The newest runner image no longer offers Python 3.9.
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
