@@ -158,6 +158,7 @@ class Packaging(unittest.TestCase):
             with open(path, encoding="utf-8") as handle:
                 ast.parse(handle.read(), filename=name, feature_version=(3, 9))
 
+    @unittest.skipUnless(hasattr(sys, "stdlib_module_names"), "Python 3.10 lists its own modules first")
     def test_only_the_standard_library_is_imported(self):
         allowed = set(sys.stdlib_module_names)
         for name, path in self.sources():

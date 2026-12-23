@@ -1,6 +1,7 @@
 """DeviceClient offline: the shared contract's vectors, the disk spill and
 replay, the states, the clock, MQTT's wire form, and the key staying secret."""
 
+import contextlib
 import io
 import json
 import logging
@@ -336,6 +337,20 @@ class ClockWarning(unittest.TestCase):
     """One warning per check when the clock is over five minutes off,
     naming the direction; a smaller skew is corrected silently."""
 
+    @contextlib.contextmanager
+    def no_logs(self, logger, level):
+        """assertNoLogs, which Python 3.9 does not have."""
+        records = []
+        handler = logging.Handler(getattr(logging, level) if isinstance(level, str) else level)
+        handler.emit = records.append
+        target = logging.getLogger(logger)
+        target.addHandler(handler)
+        try:
+            yield
+        finally:
+            target.removeHandler(handler)
+        self.assertEqual([record.getMessage() for record in records], [])
+
     def _flush_once(self, client):
         client.track("reading", {"n": 0})
         client.flush()
@@ -366,7 +381,7 @@ class ClockWarning(unittest.TestCase):
     def test_two_minutes_off_is_corrected_without_a_warning(self):
         poster = ScriptedPoster(offset_ms=120_000)
         client = make_client(poster, session_start_event=False)
-        with self.assertNoLogs("metricsis", level="WARNING"):
+        with self.no_logs("metricsis", level="WARNING"):
             self._flush_once(client)
         self.assertEqual(client.stats()["clock_offset_ms"], 120_000)
         client.close()
@@ -387,7 +402,7 @@ class ClockWarning(unittest.TestCase):
         for name, poster in cases.items():
             with self.subTest(name):
                 client = make_client(poster, session_start_event=False)
-                with self.assertNoLogs("metricsis", level="WARNING"):
+                with self.no_logs("metricsis", level="WARNING"):
                     self._flush_once(client)
                 self.assertEqual(client.stats()["clock_source"], "device")
                 self.assertEqual(len(poster.events_sent()), 1)  # nothing was held back
