@@ -1,0 +1,3001 @@
+{
+  "version": 1,
+  "notes": [
+    "Every SDK's unit tests read this file. A value {\"$repeat\": [text, count]} stands for text repeated count times.",
+    "validation.event_time_offset_seconds is relative to the moment the test runs.",
+    "responses: headers use lower-case names; count is the number of events in the request; batch is false for POST /v1/events.",
+    "responses: an offset in a single send's answer is used only when it is a whole number of milliseconds within one day, the most the platform accepts.",
+    "clock_check: skew_ms is the server's unix_ms minus floor((sent_ms + received_ms) / 2); null when the round trip is under 0 or over clock_max_round_trip_seconds, or unix_ms is not a whole number between 2020-01-01 and 2200-01-01 UTC. too_far: abs(skew) over clock_too_far_seconds. zone_hint: abs(skew) is within clock_too_far_seconds of a whole number of hours from 1 to 26.",
+    "unit_creations: after an accepted send the SDK asks GET endpoints.unit_creations once per event, unit_creation_delay_seconds later, at most unit_creation_min_gap_seconds apart, in requests of at most unit_creation_max_ids ids (oldest first, the rest wait for the next one), keeping at most unit_creation_max_pending ids (the oldest are forgotten). An event id is asked about once. query.expect is the query string without the question mark (only ids that match event_id_pattern are sent). answers: asked is the ids of the request; an answer is a 200 whose data is an array; a row counts when event_id is one of asked, unit_id is a non-empty string and unique_id is a string that is not empty after cleaning (every control character, U+0000 to U+001F, U+007F and U+0080 to U+009F (C1), becomes a space; the text is trimmed and cut to unit_creation_text_max_chars characters). expect.rows are the rows kept, in the answer's order, one per unit_id (the first wins); answered are the asked ids that appear in any kept row. stop is true for 401, 403, 404 and 405 only: the SDK never asks again. Any other non-200 answer, a body that is not an answer, or a network failure drops that request's ids, says nothing and asks again later for other ids. notices are the lines logged at info level, one per unit, once ever per unit_id."
+  ],
+  "validation": [
+    {
+      "name": "minimal event",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "payload may be empty",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {},
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "payload keeps nesting",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "spindle": {
+          "rpm": 1200,
+          "load_pct": 40
+        }
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "event_type with every allowed character",
+      "event_type": "Az09_.-",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "event_type empty",
+      "event_type": "",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_type",
+        "reason": "required"
+      }
+    },
+    {
+      "name": "event_type blank",
+      "event_type": "   ",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_type",
+        "reason": "required"
+      }
+    },
+    {
+      "name": "event_type with a space",
+      "event_type": "bad type",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_type",
+        "reason": "invalid_format"
+      }
+    },
+    {
+      "name": "event_type with a slash",
+      "event_type": "a/b",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_type",
+        "reason": "invalid_format"
+      }
+    },
+    {
+      "name": "event_type with a newline",
+      "event_type": "a\n",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_type",
+        "reason": "invalid_format"
+      }
+    },
+    {
+      "name": "event_type with a C1 control character",
+      "event_type": "a\u009b31m",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_type",
+        "reason": "invalid_format"
+      }
+    },
+    {
+      "name": "event_type 100 characters",
+      "event_type": {
+        "$repeat": [
+          "a",
+          100
+        ]
+      },
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "event_type 101 characters",
+      "event_type": {
+        "$repeat": [
+          "a",
+          101
+        ]
+      },
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_type",
+        "reason": "too_long"
+      }
+    },
+    {
+      "name": "device_id empty",
+      "event_type": "page_view",
+      "device_id": "",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "device_id",
+        "reason": "required"
+      }
+    },
+    {
+      "name": "device_id blank",
+      "event_type": "page_view",
+      "device_id": "  ",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "device_id",
+        "reason": "required"
+      }
+    },
+    {
+      "name": "device_id 255 bytes",
+      "event_type": "page_view",
+      "device_id": {
+        "$repeat": [
+          "d",
+          255
+        ]
+      },
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "device_id 256 bytes",
+      "event_type": "page_view",
+      "device_id": {
+        "$repeat": [
+          "d",
+          256
+        ]
+      },
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "device_id",
+        "reason": "too_long"
+      }
+    },
+    {
+      "name": "device_id 127 two-byte characters",
+      "event_type": "page_view",
+      "device_id": {
+        "$repeat": [
+          "ğ",
+          127
+        ]
+      },
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "device_id 128 two-byte characters is 256 bytes",
+      "event_type": "page_view",
+      "device_id": {
+        "$repeat": [
+          "ğ",
+          128
+        ]
+      },
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "device_id",
+        "reason": "too_long"
+      }
+    },
+    {
+      "name": "device_id with a NUL",
+      "event_type": "page_view",
+      "device_id": "a\u0000b",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "device_id",
+        "reason": "nul_character"
+      }
+    },
+    {
+      "name": "payload is an array",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": [
+        1,
+        2
+      ],
+      "expect": {
+        "ok": false,
+        "field": "payload",
+        "reason": "invalid_type"
+      }
+    },
+    {
+      "name": "payload is a string",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": "x",
+      "expect": {
+        "ok": false,
+        "field": "payload",
+        "reason": "invalid_type"
+      }
+    },
+    {
+      "name": "NUL in a payload value",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": "x\u0000y"
+      },
+      "expect": {
+        "ok": false,
+        "field": "payload",
+        "reason": "nul_character"
+      }
+    },
+    {
+      "name": "NUL in a payload key",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a\u0000": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "payload",
+        "reason": "nul_character"
+      }
+    },
+    {
+      "name": "NUL deep in the payload",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": [
+          {
+            "b": "\u0000"
+          }
+        ]
+      },
+      "expect": {
+        "ok": false,
+        "field": "payload",
+        "reason": "nul_character"
+      }
+    },
+    {
+      "name": "the six characters backslash u 0 0 0 0 are not a NUL",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": "\\u0000"
+      },
+      "expect": {
+        "ok": true
+      }
+    },
+    {
+      "name": "payload over 1 MiB",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": {
+          "$repeat": [
+            "x",
+            1048576
+          ]
+        }
+      },
+      "expect": {
+        "ok": false,
+        "field": "payload",
+        "reason": "too_large"
+      }
+    },
+    {
+      "name": "event time a little in the future",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": true
+      },
+      "event_time_offset_seconds": 3600
+    },
+    {
+      "name": "event time 25 hours ahead",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_time",
+        "reason": "too_far_future"
+      },
+      "event_time_offset_seconds": 90000
+    },
+    {
+      "name": "event time a week ago",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": true
+      },
+      "event_time_offset_seconds": -604800
+    },
+    {
+      "name": "event time 366 days ago",
+      "event_type": "page_view",
+      "device_id": "web-1",
+      "payload": {
+        "a": 1
+      },
+      "expect": {
+        "ok": false,
+        "field": "event_time",
+        "reason": "too_far_past"
+      },
+      "event_time_offset_seconds": -31622400
+    }
+  ],
+  "reserved_payload_keys": [
+    {
+      "name": "no reserved keys",
+      "payload": {
+        "a": 1
+      },
+      "kept": {
+        "a": 1
+      }
+    },
+    {
+      "name": "reserved keys are dropped, the SDK stamps its own",
+      "payload": {
+        "a": 1,
+        "_seq": 99,
+        "_boot_id": "x"
+      },
+      "kept": {
+        "a": 1
+      }
+    },
+    {
+      "name": "flow hints pass through untouched",
+      "payload": {
+        "flow_hint": "f1",
+        "step_hint": "s2"
+      },
+      "kept": {
+        "flow_hint": "f1",
+        "step_hint": "s2"
+      }
+    }
+  ],
+  "stamp": [
+    {
+      "name": "empty payload",
+      "payload": {},
+      "seq": 0,
+      "boot_id": "00112233445566778899aabbccddeeff",
+      "expect": {
+        "_seq": 0,
+        "_boot_id": "00112233445566778899aabbccddeeff"
+      }
+    },
+    {
+      "name": "payload keeps its keys",
+      "payload": {
+        "temp_c": 21.4
+      },
+      "seq": 41,
+      "boot_id": "00112233445566778899aabbccddeeff",
+      "expect": {
+        "temp_c": 21.4,
+        "_seq": 41,
+        "_boot_id": "00112233445566778899aabbccddeeff"
+      }
+    }
+  ],
+  "ulid": {
+    "encode": [
+      {
+        "time_ms": 0,
+        "randomness_hex": "00000000000000000000",
+        "expect": "00000000000000000000000000"
+      },
+      {
+        "time_ms": 281474976710655,
+        "randomness_hex": "ffffffffffffffffffff",
+        "expect": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+      },
+      {
+        "time_ms": 1469918176385,
+        "randomness_hex": "00000000000000000000",
+        "expect_prefix": "01ARYZ6S41"
+      },
+      {
+        "time_ms": 1,
+        "randomness_hex": "00000000000000000001",
+        "expect": "00000000010000000000000001"
+      }
+    ],
+    "valid_ids": [
+      "01ARYZ6S41TSV4RRFFQ69G5FAV",
+      "7ZZZZZZZZZZZZZZZZZZZZZZZZZ",
+      "00000000000000000000000000"
+    ],
+    "invalid_ids": [
+      "",
+      "01ARYZ6S41TSV4RRFFQ69G5FA",
+      "01ARYZ6S41TSV4RRFFQ69G5FAVV",
+      "81ARYZ6S41TSV4RRFFQ69G5FAV",
+      "01ARYZ6S41TSV4RRFFQ69G5FAU",
+      "01ARYZ6S41TSV4RRFFQ69G5FAI",
+      "01ARYZ6S41TSV4RRFFQ69G5FAL",
+      "01ARYZ6S41TSV4RRFFQ69G5FAO",
+      "01aryz6s41tsv4rrffq69g5fav",
+      "01ARYZ6S41TSV4RRFFQ69G5FA\n"
+    ]
+  },
+  "key": {
+    "valid": [
+      "mts_k_0123456789abcdef0123456789abcdef",
+      "mts_k_00000000000000000000000000000000"
+    ],
+    "invalid": [
+      "",
+      "mts_k_",
+      "mts_k_0123456789ABCDEF0123456789ABCDEF",
+      "mts_k_0123456789abcdef0123456789abcde",
+      "mts_k_0123456789abcdef0123456789abcdef0",
+      "mts_x_0123456789abcdef0123456789abcdef",
+      "mts_k_0123456789abcdef0123456789abcdeg",
+      "mts_k_0123456789abcdef0123456789abcdef\n",
+      " mts_k_0123456789abcdef0123456789abcdef"
+    ]
+  },
+  "endpoints": {
+    "valid": [
+      {
+        "url": "https://api.metricsis.com",
+        "base": "https://api.metricsis.com",
+        "insecure": false
+      },
+      {
+        "url": "https://api.metricsis.com/",
+        "base": "https://api.metricsis.com",
+        "insecure": false
+      },
+      {
+        "url": "https://gateway.example.com/metricsis/",
+        "base": "https://gateway.example.com/metricsis",
+        "insecure": false
+      },
+      {
+        "url": "http://127.0.0.1:8090",
+        "base": "http://127.0.0.1:8090",
+        "insecure": true
+      }
+    ],
+    "invalid": [
+      {
+        "url": "",
+        "insecure": true
+      },
+      {
+        "url": "api.metricsis.com",
+        "insecure": true
+      },
+      {
+        "url": "ftp://api.metricsis.com",
+        "insecure": true
+      },
+      {
+        "url": "file:///etc/passwd",
+        "insecure": true
+      },
+      {
+        "url": "https://",
+        "insecure": true
+      },
+      {
+        "url": "https://user:pw@api.metricsis.com",
+        "insecure": true
+      },
+      {
+        "url": "https://api.metricsis.com?x=1",
+        "insecure": true
+      },
+      {
+        "url": "https://api.metricsis.com#frag",
+        "insecure": true
+      },
+      {
+        "url": "https://api.metricsis.com:notaport",
+        "insecure": true
+      },
+      {
+        "url": "http://api.metricsis.com",
+        "insecure": false
+      }
+    ]
+  },
+  "responses": [
+    {
+      "name": "batch accepted, errors is null",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 3,
+          "duplicates": 0,
+          "rejected": 0,
+          "errors": null
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 3,
+      "expect": {
+        "action": "deliver",
+        "state": "running",
+        "requeue": [],
+        "dropped": [],
+        "duplicates": 0,
+        "request_id": "11111111-2222-3333-4444-555555555555"
+      }
+    },
+    {
+      "name": "batch accepted, errors is empty",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 3,
+          "duplicates": 0,
+          "rejected": 0,
+          "errors": []
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 3,
+      "expect": {
+        "action": "deliver",
+        "requeue": [],
+        "dropped": []
+      }
+    },
+    {
+      "name": "batch partial: one refused for good, one to try again",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 10,
+          "duplicates": 0,
+          "rejected": 2,
+          "errors": [
+            {
+              "index": 3,
+              "code": "VALIDATION_FAILED",
+              "message": "event_type is required"
+            },
+            {
+              "index": 9,
+              "code": "QUEUE_FULL",
+              "message": "queue unavailable"
+            }
+          ]
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 12,
+      "expect": {
+        "action": "deliver",
+        "requeue": [
+          9
+        ],
+        "dropped": [
+          [
+            3,
+            "VALIDATION_FAILED"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "batch: INTERNAL_ERROR is final for that event",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 1,
+          "duplicates": 0,
+          "rejected": 1,
+          "errors": [
+            {
+              "index": 0,
+              "code": "INTERNAL_ERROR",
+              "message": "x"
+            }
+          ]
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 2,
+      "expect": {
+        "action": "deliver",
+        "requeue": [],
+        "dropped": [
+          [
+            0,
+            "INTERNAL_ERROR"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "batch: an unknown error code is dropped, never retried",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 0,
+          "duplicates": 0,
+          "rejected": 1,
+          "errors": [
+            {
+              "index": 0,
+              "code": "SOMETHING_NEW",
+              "message": "x"
+            }
+          ]
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "requeue": [],
+        "dropped": [
+          [
+            0,
+            "SOMETHING_NEW"
+          ]
+        ]
+      }
+    },
+    {
+      "name": "batch: an index outside the batch is ignored and counted",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 1,
+          "duplicates": 0,
+          "rejected": 1,
+          "errors": [
+            {
+              "index": 7,
+              "code": "VALIDATION_FAILED",
+              "message": "x"
+            }
+          ]
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 2,
+      "expect": {
+        "action": "deliver",
+        "requeue": [],
+        "dropped": [],
+        "anomalies": 1
+      }
+    },
+    {
+      "name": "batch: a repeated index counts once",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 0,
+          "duplicates": 0,
+          "rejected": 1,
+          "errors": [
+            {
+              "index": 0,
+              "code": "VALIDATION_FAILED",
+              "message": "x"
+            },
+            {
+              "index": 0,
+              "code": "QUEUE_FULL",
+              "message": "x"
+            }
+          ]
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "requeue": [],
+        "dropped": [
+          [
+            0,
+            "VALIDATION_FAILED"
+          ]
+        ],
+        "anomalies": 1
+      }
+    },
+    {
+      "name": "batch: duplicates are delivered, not errors",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "accepted": 1,
+          "duplicates": 2,
+          "rejected": 0,
+          "errors": null
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 3,
+      "expect": {
+        "action": "deliver",
+        "duplicates": 2,
+        "requeue": [],
+        "dropped": []
+      }
+    },
+    {
+      "name": "batch: the usage warning header is passed on",
+      "status": 202,
+      "headers": {
+        "x-usage-warning": "80% of the monthly event quota used"
+      },
+      "body": {
+        "data": {
+          "accepted": 1,
+          "duplicates": 0,
+          "rejected": 0,
+          "errors": null
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "usage_warning": "80% of the monthly event quota used"
+      }
+    },
+    {
+      "name": "single accepted with the learned offset",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "event_id": "01ARYZ6S41TSV4RRFFQ69G5FAV",
+          "accepted": true,
+          "duplicate": false,
+          "corrected_time": "2026-10-18T15:56:23Z",
+          "time_offset_ms": -7200123
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": false,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "duplicates": 0,
+        "time_offset_ms": -7200123
+      }
+    },
+    {
+      "name": "single duplicate",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "event_id": "01ARYZ6S41TSV4RRFFQ69G5FAV",
+          "accepted": true,
+          "duplicate": true,
+          "time_offset_ms": 0
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": false,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "duplicates": 1,
+        "time_offset_ms": 0
+      }
+    },
+    {
+      "name": "single: an offset of exactly a day is used",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "event_id": "01ARYZ6S41TSV4RRFFQ69G5FAV",
+          "accepted": true,
+          "duplicate": false,
+          "time_offset_ms": -86400000
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": false,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "time_offset_ms": -86400000
+      }
+    },
+    {
+      "name": "single: an offset beyond a day is not the platform's and is not used",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "event_id": "01ARYZ6S41TSV4RRFFQ69G5FAV",
+          "accepted": true,
+          "duplicate": false,
+          "time_offset_ms": 1000000000000000
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": false,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "time_offset_ms": null
+      }
+    },
+    {
+      "name": "single: a fractional offset is not used",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "data": {
+          "event_id": "01ARYZ6S41TSV4RRFFQ69G5FAV",
+          "accepted": true,
+          "duplicate": false,
+          "time_offset_ms": 1.5
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": false,
+      "count": 1,
+      "expect": {
+        "action": "deliver",
+        "time_offset_ms": null
+      }
+    },
+    {
+      "name": "202 that cannot be read is tried again",
+      "status": 202,
+      "headers": {},
+      "body": "not json",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "state": "running",
+        "code": "SDK_UNREADABLE_RESPONSE"
+      }
+    },
+    {
+      "name": "202 without data is tried again",
+      "status": 202,
+      "headers": {},
+      "body": {
+        "meta": {}
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "code": "SDK_UNREADABLE_RESPONSE"
+      }
+    },
+    {
+      "name": "400 INVALID_JSON",
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "INVALID_JSON",
+          "message": "bad json"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "state": "running",
+        "code": "INVALID_JSON",
+        "request_id": "11111111-2222-3333-4444-555555555555"
+      }
+    },
+    {
+      "name": "400 VALIDATION_FAILED",
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "VALIDATION_FAILED",
+          "message": "empty batch"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "code": "VALIDATION_FAILED",
+        "clock_refused": false,
+        "fields": []
+      }
+    },
+    {
+      "name": "400 on a single send for the client time offset",
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "VALIDATION_FAILED",
+          "message": "invalid client time offset"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": false,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "clock_refused": true
+      }
+    },
+    {
+      "name": "400 with the same words on a batch is not the clock",
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "VALIDATION_FAILED",
+          "message": "invalid client time offset"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "clock_refused": false
+      }
+    },
+    {
+      "name": "400 naming the event_time field",
+      "status": 400,
+      "headers": {},
+      "batch": false,
+      "count": 1,
+      "body": {
+        "error": {
+          "code": "VALIDATION_FAILED",
+          "message": "Validation failed",
+          "details": [
+            {
+              "field": "event_time",
+              "reason": "too_far_future",
+              "message": "event_time must not be more than 24 hours in the future"
+            }
+          ]
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "action": "drop",
+        "fields": [
+          "event_time"
+        ],
+        "clock_refused": false
+      }
+    },
+    {
+      "name": "401 AUTH_REQUIRED",
+      "status": 401,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "AUTH_REQUIRED",
+          "message": "missing"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted",
+        "code": "AUTH_REQUIRED"
+      }
+    },
+    {
+      "name": "401 AUTH_INVALID_API_KEY",
+      "status": 401,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "AUTH_INVALID_API_KEY",
+          "message": "revoked"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted",
+        "code": "AUTH_INVALID_API_KEY"
+      }
+    },
+    {
+      "name": "401 with a code we do not know",
+      "status": 401,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "SOMETHING",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted"
+      }
+    },
+    {
+      "name": "401 with no body",
+      "status": 401,
+      "headers": {},
+      "body": "",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted",
+        "code": "HTTP_401"
+      }
+    },
+    {
+      "name": "402 PLAN_LIMIT_REACHED",
+      "status": 402,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "PLAN_LIMIT_REACHED",
+          "message": "monthly event limit reached"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_plan",
+        "state": "paused_plan",
+        "code": "PLAN_LIMIT_REACHED"
+      }
+    },
+    {
+      "name": "402 with a code we do not know",
+      "status": 402,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "OTHER",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_plan",
+        "state": "paused_plan"
+      }
+    },
+    {
+      "name": "403 AUTH_INSUFFICIENT_SCOPE",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "AUTH_INSUFFICIENT_SCOPE",
+          "message": "scope"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted"
+      }
+    },
+    {
+      "name": "403 AUTH_FORBIDDEN",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "AUTH_FORBIDDEN",
+          "message": "tenant"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted"
+      }
+    },
+    {
+      "name": "403 AUTH_TENANT_SUSPENDED waits like a plan limit",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "AUTH_TENANT_SUSPENDED",
+          "message": "This account is suspended."
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_plan",
+        "state": "paused_plan",
+        "code": "AUTH_TENANT_SUSPENDED"
+      }
+    },
+    {
+      "name": "403 with a code we do not know halts (fail closed)",
+      "status": 403,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "WAF",
+          "message": "blocked"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted"
+      }
+    },
+    {
+      "name": "408 is tried again",
+      "status": 408,
+      "headers": {},
+      "body": "",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "state": "running"
+      }
+    },
+    {
+      "name": "413 splits",
+      "status": 413,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "PAYLOAD_TOO_LARGE",
+          "message": "too large"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "split",
+        "state": "running"
+      }
+    },
+    {
+      "name": "415 halts: the SDK or a proxy is misconfigured",
+      "status": 415,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "UNSUPPORTED_MEDIA_TYPE",
+          "message": "type"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted"
+      }
+    },
+    {
+      "name": "429 with Retry-After",
+      "status": 429,
+      "headers": {
+        "retry-after": "7"
+      },
+      "body": {
+        "error": {
+          "code": "ING_RATE_LIMITED",
+          "message": "slow down"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_rate",
+        "state": "paused_rate",
+        "retry_after": 7
+      }
+    },
+    {
+      "name": "429 without Retry-After falls back to a minute",
+      "status": 429,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "ING_RATE_LIMITED",
+          "message": "slow down"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_rate",
+        "retry_after": 60
+      }
+    },
+    {
+      "name": "429 with an HTTP date falls back to a minute",
+      "status": 429,
+      "headers": {
+        "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"
+      },
+      "body": {
+        "error": {
+          "code": "ING_RATE_LIMITED",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_rate",
+        "retry_after": 60
+      }
+    },
+    {
+      "name": "429 with 0 waits at least a second",
+      "status": 429,
+      "headers": {
+        "retry-after": "0"
+      },
+      "body": {
+        "error": {
+          "code": "ING_RATE_LIMITED",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_rate",
+        "retry_after": 1
+      }
+    },
+    {
+      "name": "429 with a huge Retry-After is capped at an hour",
+      "status": 429,
+      "headers": {
+        "retry-after": "999999"
+      },
+      "body": {
+        "error": {
+          "code": "ING_RATE_LIMITED",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_rate",
+        "retry_after": 3600
+      }
+    },
+    {
+      "name": "429 with a negative Retry-After falls back",
+      "status": 429,
+      "headers": {
+        "retry-after": "-5"
+      },
+      "body": {
+        "error": {
+          "code": "ING_RATE_LIMITED",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "pause_rate",
+        "retry_after": 60
+      }
+    },
+    {
+      "name": "500 is tried again",
+      "status": 500,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "INTERNAL_ERROR",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "state": "running"
+      }
+    },
+    {
+      "name": "502 from a proxy is tried again",
+      "status": 502,
+      "headers": {},
+      "body": "<html>bad gateway</html>",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "state": "running",
+        "code": "HTTP_502"
+      }
+    },
+    {
+      "name": "503 QUEUE_FULL",
+      "status": 503,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "QUEUE_FULL",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "code": "QUEUE_FULL"
+      }
+    },
+    {
+      "name": "503 SERVICE_UNAVAILABLE",
+      "status": 503,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "SERVICE_UNAVAILABLE",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "code": "SERVICE_UNAVAILABLE"
+      }
+    },
+    {
+      "name": "301 is the wrong endpoint: halt, never follow",
+      "status": 301,
+      "headers": {},
+      "body": "",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted",
+        "code": "HTTP_301"
+      }
+    },
+    {
+      "name": "302 halts too",
+      "status": 302,
+      "headers": {},
+      "body": "",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted"
+      }
+    },
+    {
+      "name": "404 is dropped",
+      "status": 404,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "NOT_FOUND",
+          "message": "x"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "state": "running"
+      }
+    },
+    {
+      "name": "418 is dropped",
+      "status": 418,
+      "headers": {},
+      "body": "",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "state": "running"
+      }
+    },
+    {
+      "name": "request id from the header when the body has none",
+      "status": 500,
+      "headers": {
+        "x-request-id": "abc-123"
+      },
+      "body": "",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "request_id": "abc-123"
+      }
+    },
+    {
+      "name": "a request id with odd characters is ignored",
+      "status": 500,
+      "headers": {
+        "x-request-id": "bad id\r\ninjected"
+      },
+      "body": "",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "request_id": null
+      }
+    },
+    {
+      "name": "server text has its control characters removed",
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "VALIDATION_FAILED",
+          "message": "line1\nline2\u001b[31m"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "message": "line1 line2 [31m"
+      }
+    },
+    {
+      "name": "server text has its C1 control characters removed",
+      "status": 400,
+      "headers": {},
+      "body": {
+        "error": {
+          "code": "VALIDATION_FAILED",
+          "message": "a\u009b31mb\u0085c\u0080d\u009fe"
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "drop",
+        "message": "a 31mb c d e"
+      }
+    }
+  ],
+  "backoff": [
+    {
+      "attempt": 0,
+      "random": 0.0,
+      "expect_seconds": 0.5
+    },
+    {
+      "attempt": 0,
+      "random": 0.5,
+      "expect_seconds": 1.0
+    },
+    {
+      "attempt": 0,
+      "random": 1.0,
+      "expect_seconds": 1.5
+    },
+    {
+      "attempt": 1,
+      "random": 0.0,
+      "expect_seconds": 1.0
+    },
+    {
+      "attempt": 1,
+      "random": 1.0,
+      "expect_seconds": 3.0
+    },
+    {
+      "attempt": 2,
+      "random": 0.0,
+      "expect_seconds": 2.0
+    },
+    {
+      "attempt": 2,
+      "random": 1.0,
+      "expect_seconds": 6.0
+    },
+    {
+      "attempt": 5,
+      "random": 0.5,
+      "expect_seconds": 4.0
+    }
+  ],
+  "clock": [
+    {
+      "name": "not measured yet",
+      "offset_ms": null,
+      "applied_seconds": 0
+    },
+    {
+      "name": "within the threshold",
+      "offset_ms": 29000,
+      "applied_seconds": 0
+    },
+    {
+      "name": "exactly the threshold",
+      "offset_ms": 30000,
+      "applied_seconds": 0
+    },
+    {
+      "name": "device clock behind",
+      "offset_ms": 31000,
+      "applied_seconds": 31
+    },
+    {
+      "name": "device clock ahead",
+      "offset_ms": -90000,
+      "applied_seconds": -90
+    },
+    {
+      "name": "two hours off",
+      "offset_ms": -7200123,
+      "applied_seconds": -7200.123
+    }
+  ],
+  "clock_check": [
+    {
+      "name": "clock right",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800200,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792336800100
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 0,
+        "too_far": false,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "device 3 hours behind",
+      "sent_ms": 1792326000000,
+      "received_ms": 1792326000400,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792336800200
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 10800000,
+        "too_far": true,
+        "zone_hint": true
+      }
+    },
+    {
+      "name": "device 20 minutes ahead",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792335600050
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": -1200000,
+        "too_far": true,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "exactly 5 minutes is not too far",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792337100050
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 300000,
+        "too_far": false,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "one millisecond past 5 minutes",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792337100051
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 300001,
+        "too_far": true,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "3 hours 4 minutes: still a time zone hint",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792347840050
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 11040000,
+        "too_far": true,
+        "zone_hint": true
+      }
+    },
+    {
+      "name": "3 hours 6 minutes: no hint",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792347960050
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 11160000,
+        "too_far": true,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "26 hours: hint",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792430400050
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 93600000,
+        "too_far": true,
+        "zone_hint": true
+      }
+    },
+    {
+      "name": "27 hours: no hint",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792434000050
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 97200000,
+        "too_far": true,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "3 days ahead",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792077600050
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": -259200000,
+        "too_far": true,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "round trip of exactly 30 seconds is used",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336830000,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792336815000
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": 0,
+        "too_far": false,
+        "zone_hint": false
+      }
+    },
+    {
+      "name": "round trip over 30 seconds is not used",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336830001,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792336815000
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "the clock went backwards during the request",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336799995,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z",
+          "unix_ms": 1792336800000
+        },
+        "meta": {
+          "request_id": "11111111-2222-3333-4444-555555555555"
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "no unix_ms",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "server_time": "2026-10-18T15:20:00Z"
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "unix_ms is a string",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "unix_ms": "1792336800000"
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "unix_ms is not a whole number",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "unix_ms": 1792336800000.5
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "unix_ms is a boolean",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "unix_ms": true
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "unix_ms before 2020",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "unix_ms": 1577836799999
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "unix_ms after 2200",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": {
+          "unix_ms": 7258118400000
+        }
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "data is a list",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": {
+        "data": [
+          1792336800000
+        ]
+      },
+      "expect": {
+        "skew_ms": null
+      }
+    },
+    {
+      "name": "body is not an object",
+      "sent_ms": 1792336800000,
+      "received_ms": 1792336800100,
+      "body": [
+        1,
+        2,
+        3
+      ],
+      "expect": {
+        "skew_ms": null
+      }
+    }
+  ],
+  "batching": [
+    {
+      "name": "all fit",
+      "max_events": 1000,
+      "max_bytes": 1000,
+      "sizes": [
+        100,
+        100,
+        100
+      ],
+      "expect": [
+        [
+          0,
+          1,
+          2
+        ]
+      ]
+    },
+    {
+      "name": "the event count limit splits",
+      "max_events": 2,
+      "max_bytes": 1000,
+      "sizes": [
+        10,
+        10,
+        10,
+        10,
+        10
+      ],
+      "expect": [
+        [
+          0,
+          1
+        ],
+        [
+          2,
+          3
+        ],
+        [
+          4
+        ]
+      ]
+    },
+    {
+      "name": "the byte limit splits (each event also costs one separator byte)",
+      "max_events": 1000,
+      "max_bytes": 100,
+      "sizes": [
+        40,
+        40,
+        40
+      ],
+      "expect": [
+        [
+          0,
+          1
+        ],
+        [
+          2
+        ]
+      ]
+    },
+    {
+      "name": "exactly at the byte limit stays together",
+      "max_events": 1000,
+      "max_bytes": 82,
+      "sizes": [
+        40,
+        40
+      ],
+      "expect": [
+        [
+          0,
+          1
+        ]
+      ]
+    },
+    {
+      "name": "an oversized event travels alone, the server decides",
+      "max_events": 1000,
+      "max_bytes": 100,
+      "sizes": [
+        500,
+        10
+      ],
+      "expect": [
+        [
+          0
+        ],
+        [
+          1
+        ]
+      ]
+    }
+  ],
+  "splitting": [
+    {
+      "name": "413 on 5 events: halves of 2 and 3",
+      "count": 5,
+      "expect": [
+        [
+          0,
+          1
+        ],
+        [
+          2,
+          3,
+          4
+        ]
+      ]
+    },
+    {
+      "name": "413 on 2 events",
+      "count": 2,
+      "expect": [
+        [
+          0
+        ],
+        [
+          1
+        ]
+      ]
+    }
+  ],
+  "unit_creations": {
+    "query": [
+      {
+        "name": "one id",
+        "ids": [
+          "01JD0000000000000000000001"
+        ],
+        "expect": "event_id=01JD0000000000000000000001"
+      },
+      {
+        "name": "three ids repeat the parameter",
+        "ids": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": "event_id=01JD0000000000000000000001&event_id=01JD0000000000000000000002&event_id=01JD0000000000000000000003"
+      }
+    ],
+    "answers": [
+      {
+        "name": "no unit created: an empty answer",
+        "status": 200,
+        "body": {
+          "data": [],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "one unit created",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001"
+          ],
+          "notices": [
+            "metricsis: You sent LOT-77. It did not exist, so it was created (event_id=01JD0000000000000000000001)"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1"
+            }
+          ]
+        }
+      },
+      {
+        "name": "two events, two units, in the answer's order",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1",
+              "created_at": "2026-11-18T10:00:00Z"
+            },
+            {
+              "event_id": "01JD0000000000000000000002",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-78",
+              "unit_id": "u-2",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001",
+            "01JD0000000000000000000002"
+          ],
+          "notices": [
+            "metricsis: You sent LOT-77. It did not exist, so it was created (event_id=01JD0000000000000000000001)",
+            "metricsis: You sent LOT-78. It did not exist, so it was created (event_id=01JD0000000000000000000002)"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1"
+            },
+            {
+              "event_id": "01JD0000000000000000000002",
+              "unique_id": "LOT-78",
+              "unit_id": "u-2"
+            }
+          ]
+        }
+      },
+      {
+        "name": "one event bound by two flows: two rows, one event answered",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1",
+              "created_at": "2026-11-18T10:00:00Z"
+            },
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-79",
+              "unit_id": "u-3",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001"
+          ],
+          "notices": [
+            "metricsis: You sent LOT-77. It did not exist, so it was created (event_id=01JD0000000000000000000001)",
+            "metricsis: You sent LOT-79. It did not exist, so it was created (event_id=01JD0000000000000000000001)"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1"
+            },
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "LOT-79",
+              "unit_id": "u-3"
+            }
+          ]
+        }
+      },
+      {
+        "name": "the same unit twice in one answer is announced once",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1",
+              "created_at": "2026-11-18T10:00:00Z"
+            },
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001"
+          ],
+          "notices": [
+            "metricsis: You sent LOT-77. It did not exist, so it was created (event_id=01JD0000000000000000000001)"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1"
+            }
+          ]
+        }
+      },
+      {
+        "name": "a row for an event that was not asked about is ignored",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000009",
+              "event_type": "barcode_scan",
+              "unique_id": "X",
+              "unit_id": "u-9",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "a row with no unit_id is skipped",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-77",
+              "unit_id": "",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "a row with no unique_id is skipped",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "  ",
+              "unit_id": "u-1",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "a row that is not an object is skipped",
+        "status": 200,
+        "body": {
+          "data": [
+            "x",
+            null,
+            7,
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001"
+          ],
+          "notices": [
+            "metricsis: You sent LOT-77. It did not exist, so it was created (event_id=01JD0000000000000000000001)"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "LOT-77",
+              "unit_id": "u-1"
+            }
+          ]
+        }
+      },
+      {
+        "name": "data is not an array",
+        "status": 200,
+        "body": {
+          "data": {
+            "event_id": "01JD0000000000000000000001"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "body is not an object",
+        "status": 200,
+        "body": [
+          "a"
+        ],
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "control characters in unique_id become spaces",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "A\u0000B\nC\u001b[31mDE",
+              "unit_id": "u-4",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "A B C [31mD E",
+              "unit_id": "u-4"
+            }
+          ],
+          "notices": [
+            "metricsis: You sent A B C [31mD E. It did not exist, so it was created (event_id=01JD0000000000000000000001)"
+          ]
+        }
+      },
+      {
+        "name": "C1 control characters in unique_id become spaces and are trimmed",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "\u0085X\u009bY\u0080Z\u009f",
+              "unit_id": "u-c1",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "X Y Z",
+              "unit_id": "u-c1"
+            }
+          ],
+          "notices": [
+            "metricsis: You sent X Y Z. It did not exist, so it was created (event_id=01JD0000000000000000000001)"
+          ]
+        }
+      },
+      {
+        "name": "an over-long unique_id is cut to 100 characters",
+        "status": 200,
+        "body": {
+          "data": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "event_type": "barcode_scan",
+              "unique_id": "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
+              "unit_id": "u-5",
+              "created_at": "2026-11-18T10:00:00Z"
+            }
+          ],
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [
+            "01JD0000000000000000000001"
+          ],
+          "rows": [
+            {
+              "event_id": "01JD0000000000000000000001",
+              "unique_id": "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL",
+              "unit_id": "u-5"
+            }
+          ],
+          "notices": [
+            "metricsis: You sent LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLL. It did not exist, so it was created (event_id=01JD0000000000000000000001)"
+          ]
+        }
+      },
+      {
+        "name": "401 stops for good",
+        "status": 401,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": true,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "403 AUTH_INSUFFICIENT_SCOPE stops for good",
+        "status": 403,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": true,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "404 from an older server stops for good",
+        "status": 404,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": true,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "405 stops for good",
+        "status": 405,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": true,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "402 drops the round, keeps asking later",
+        "status": 402,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "429 drops the round, keeps asking later",
+        "status": 429,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "500 drops the round, keeps asking later",
+        "status": 500,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "503 drops the round, keeps asking later",
+        "status": 503,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      },
+      {
+        "name": "400 drops the round, keeps asking later",
+        "status": 400,
+        "body": {
+          "error": {
+            "code": "X",
+            "message": "m"
+          },
+          "meta": {
+            "request_id": "11111111-2222-3333-4444-555555555555"
+          }
+        },
+        "asked": [
+          "01JD0000000000000000000001",
+          "01JD0000000000000000000002",
+          "01JD0000000000000000000003"
+        ],
+        "expect": {
+          "stop": false,
+          "answered": [],
+          "notices": [],
+          "rows": []
+        }
+      }
+    ]
+  }
+}

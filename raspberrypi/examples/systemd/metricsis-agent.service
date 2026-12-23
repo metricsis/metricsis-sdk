@@ -1,0 +1,51 @@
+# The Metricsis agent on a Raspberry Pi: starts at boot, restarts after a
+# crash, and on stop sends what it can and keeps the rest on disk.
+#
+# Install (as root):
+#   useradd --system --home /opt/metricsis-agent --shell /usr/sbin/nologin metricsis-agent
+#   python3 -m venv /opt/metricsis-agent/venv
+#   /opt/metricsis-agent/venv/bin/pip install metricsis-raspberrypi   # add [mqtt] for MQTT
+#   cp agent.py /opt/metricsis-agent/agent.py
+#   install -d -m 0750 /etc/metricsis-agent
+#   install -m 0600 agent.env /etc/metricsis-agent/agent.env  # METRICSIS_API_KEY=mts_k_... and the rest
+#   cp metricsis-agent.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now metricsis-agent
+#   journalctl -u metricsis-agent -f
+[Unit]
+Description=Metricsis agent
+Wants=network-online.target time-sync.target
+After=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=metricsis-agent
+Group=metricsis-agent
+EnvironmentFile=/etc/metricsis-agent/agent.env
+# The disk queue: /var/lib/metricsis-agent/queue, kept across restarts and
+# reboots. systemd creates it, owned by the service user.
+StateDirectory=metricsis-agent
+StateDirectoryMode=0700
+ExecStart=/opt/metricsis-agent/venv/bin/python3 -u /opt/metricsis-agent/agent.py
+# After the agent has stopped, one more bounded attempt to empty the queue.
+# Whatever it cannot send stays queued for the next start.
+ExecStopPost=/opt/metricsis-agent/venv/bin/python3 -u /opt/metricsis-agent/agent.py --drain
+Restart=always
+RestartSec=5
+# Exit status 2 is a configuration error (a malformed key or id): restarting
+# cannot fix it, so systemd does not loop on it.
+RestartPreventExitStatus=2
+TimeoutStopSec=45
+KillSignal=SIGTERM
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

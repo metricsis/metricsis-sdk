@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "metricsis-raspberrypi"
+dynamic = ["version"]
+description = "Send events from a Raspberry Pi (or any Linux device) to a Metricsis project, over HTTPS or MQTT."
+readme = "README.md"
+requires-python = ">=3.9"
+# The base SDK (python) carries the shared contract: validation, the
+# answer table, the clock. It has no dependencies of its own.
+# 0.2 is the first base with ca_bundle and the batch timeout this package
+# passes on; both packages move together.
+dependencies = ["metricsis>=0.2,<0.3"]
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Metricsis", email = "hello@metricsis.com" }]
+keywords = ["metricsis", "events", "telemetry", "iot"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Operating System :: POSIX :: Linux",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Documentation = "https://metricsis.com/docs/raspberry-pi/"
+Source = "https://github.com/metricsis/metricsis-sdk"
+Issues = "https://github.com/metricsis/metricsis-sdk/issues"
+
+[project.optional-dependencies]
+# MQTT is optional: HTTP needs nothing beyond the standard library.
+mqtt = ["paho-mqtt>=2.0,<3"]
+
+[tool.setuptools.dynamic]
+version = { attr = "metricsis_pi._version.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+metricsis_pi = ["py.typed"]

@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "source": "The Metricsis ingestion API: https://metricsis.com/docs/http-api",
+  "key": {
+    "header": "X-API-Key",
+    "pattern": "^mts_k_[0-9a-f]{32}$"
+  },
+  "endpoints": {
+    "single": "/v1/events",
+    "batch": "/v1/events/batch",
+    "time": "/v1/time",
+    "unit_creations": "/v1/key/unit-creations"
+  },
+  "defaults": {
+    "flush_size": 20,
+    "flush_interval_seconds": 10,
+    "max_retries": 3,
+    "backoff_seconds": [1, 2, 4],
+    "jitter_low": 0.5,
+    "jitter_high": 1.5,
+    "close_timeout_seconds": 5,
+    "request_timeout_seconds": 10,
+    "max_batch_events": 1000,
+    "max_batch_bytes": 4718592,
+    "max_payload_bytes": 1048576,
+    "max_response_bytes": 1048576,
+    "clock_warn_seconds": 30,
+    "clock_remeasure_seconds": 3600,
+    "clock_check_seconds": 21600,
+    "clock_check_retry_seconds": 300,
+    "clock_too_far_seconds": 300,
+    "clock_max_round_trip_seconds": 30,
+    "plan_probe_seconds": 3600,
+    "rate_limit_fallback_seconds": 60,
+    "retry_after_max_seconds": 3600,
+    "usage_warning_repeat_seconds": 3600,
+    "unit_creation_delay_seconds": 15,
+    "unit_creation_min_gap_seconds": 10,
+    "unit_creation_max_ids": 100,
+    "unit_creation_max_pending": 1000,
+    "unit_creation_text_max_chars": 100
+  },
+  "event": {
+    "event_type_pattern": "^[A-Za-z0-9_.-]{1,100}$",
+    "device_id_max_bytes": 255,
+    "event_id_pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+    "max_future_seconds": 86400,
+    "max_past_seconds": 31536000,
+    "reserved_payload_keys": ["_seq", "_boot_id"],
+    "session_event_type": "sdk_session_start"
+  },
+  "states": ["running", "paused_rate", "paused_plan", "halted", "closed"],
+  "actions": {
+    "deliver": "202: the events are delivered, except the indices the body lists in errors",
+    "drop": "the events are dropped and surfaced; retrying cannot help",
+    "halt": "stop flushing, keep buffering up to the cap, surface once; the key must be replaced",
+    "pause_plan": "stop flushing, surface once; probe again after plan_probe_seconds",
+    "pause_rate": "wait Retry-After, drop nothing",
+    "split": "send the two halves separately; a single event is dropped",
+    "retry": "keep the events and try again with backoff and jitter"
+  },
+  "status_table": [
+    {"status": 202, "action": "deliver", "state": "running"},
+    {"status": 400, "code": "INVALID_JSON", "action": "drop", "state": "running"},
+    {"status": 400, "code": "VALIDATION_FAILED", "action": "drop", "state": "running"},
+    {"status": 401, "code": "AUTH_REQUIRED", "action": "halt", "state": "halted"},
+    {"status": 401, "code": "AUTH_INVALID_API_KEY", "action": "halt", "state": "halted"},
+    {"status": 402, "code": "PLAN_LIMIT_REACHED", "action": "pause_plan", "state": "paused_plan"},
+    {"status": 403, "code": "AUTH_INSUFFICIENT_SCOPE", "action": "halt", "state": "halted"},
+    {"status": 403, "code": "AUTH_FORBIDDEN", "action": "halt", "state": "halted"},
+    {"status": 403, "code": "AUTH_TENANT_SUSPENDED", "action": "pause_plan", "state": "paused_plan"},
+    {"status": 408, "action": "retry", "state": "running"},
+    {"status": 413, "code": "PAYLOAD_TOO_LARGE", "action": "split", "state": "running"},
+    {"status": 415, "code": "UNSUPPORTED_MEDIA_TYPE", "action": "halt", "state": "halted"},
+    {"status": 429, "code": "ING_RATE_LIMITED", "action": "pause_rate", "state": "paused_rate"},
+    {"status": 500, "action": "retry", "state": "running"},
+    {"status": 503, "code": "QUEUE_FULL", "action": "retry", "state": "running"},
+    {"status": 503, "code": "SERVICE_UNAVAILABLE", "action": "retry", "state": "running"}
+  ],
+  "status_fallbacks": {
+    "other_4xx": {"action": "drop", "state": "running"},
+    "other_5xx": {"action": "retry", "state": "running"},
+    "other": {"action": "halt", "state": "halted"}
+  },
+  "batch_error_codes": {
+    "VALIDATION_FAILED": "drop",
+    "INTERNAL_ERROR": "drop",
+    "QUEUE_FULL": "requeue"
+  },
+  "batch_error_unknown_code": "drop"
+}

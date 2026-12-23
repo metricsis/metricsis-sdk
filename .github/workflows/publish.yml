@@ -1,0 +1,50 @@
+# Publishes one package when its tag is pushed: js-v1.2.3, node-v1.2.3,
+# python-v1.2.3 or raspberrypi-v1.2.3. No token is stored: npm and PyPI trust
+# this workflow (trusted publishing). raspberrypi needs its python version first.
+name: publish
+on:
+  push:
+    tags: ["js-v*", "node-v*", "python-v*", "raspberrypi-v*"]
+permissions:
+  contents: read
+jobs:
+  npm:
+    if: startsWith(github.ref_name, 'js-v') || startsWith(github.ref_name, 'node-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Test and publish
+        run: |
+          cd "${GITHUB_REF_NAME%%-v*}"
+          test "$(node -p "require('./package.json').version")" = "${GITHUB_REF_NAME#*-v}"
+          npm ci
+          npm run build
+          node --test --test-concurrency=1 tests/*.test.mjs
+          npm publish
+  pypi:
+    if: startsWith(github.ref_name, 'python-v') || startsWith(github.ref_name, 'raspberrypi-v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: "3.13" }
+      - name: Test and build
+        run: |
+          dir="${GITHUB_REF_NAME%%-v*}"
+          pip install build ./python "./raspberrypi[mqtt]"
+          (cd "$dir/tests" && python -m unittest discover -s . -p "test_*.py")
+          python -m build --outdir dist "$dir"
+          ls dist | grep -F -- "-${GITHUB_REF_NAME#*-v}.tar.gz"
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
