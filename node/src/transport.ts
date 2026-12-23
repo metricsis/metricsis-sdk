@@ -49,13 +49,25 @@ const BATCH_ERROR_CODES: Readonly<Record<string, "drop" | "requeue">> = {
   QUEUE_FULL: "requeue",
 };
 
+// Mirrors `answers_without_a_code` in contract/contract.json; a test keeps the two
+// equal. A 3xx or 4xx without a readable error.code was written by something between
+// the SDK and the platform (a proxy, a firewall, a Wi-Fi login page): it decides
+// nothing about the events or the key, so they are kept and sent again.
+export const WITHOUT_A_CODE: {
+  readonly from: number;
+  readonly to: number;
+  readonly except: readonly number[];
+  readonly action: Action;
+  readonly state: State;
+} = { from: 300, to: 499, except: [402, 408, 413, 429], action: "retry", state: "running" };
+
 const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const SAFE_CODE = /^[A-Z0-9_]{1,64}$/;
 const SAFE_FIELD = /^[A-Za-z0-9_.[\]-]{1,64}$/;
 // C0, DEL and C1 (U+0080 to U+009F): an 8-bit terminal acts on U+009B as on ESC [.
 const CONTROL = /[\x00-\x1f\x7f-\x9f]/g;
-// The platform refuses a clock more than 24 hours off, so a larger offset in an
-// answer is not the platform's: it would only push event times out of range.
+// The contract takes no offset over 24 hours from an answer: a wrong one would push
+// event times out of range. A clock that far off is learned from GET /v1/time instead.
 const MAX_OFFSET_MS = 86_400_000;
 
 // The server reads an ingest body for 10 s plus its size at 16 KiB/s (10 minutes
@@ -150,6 +162,10 @@ export function parseRetryAfter(headers: Readonly<Record<string, string>>): numb
 }
 
 function lookup(status: number, code: string | null): [Action, State] {
+  const rule = WITHOUT_A_CODE;
+  if (code === null && status >= rule.from && status <= rule.to && !rule.except.includes(status)) {
+    return [rule.action, rule.state];
+  }
   let generic: [Action, State] | null = null;
   for (const [rowStatus, rowCode, action, state] of STATUS_TABLE) {
     if (rowStatus !== status) {
@@ -171,7 +187,7 @@ function lookup(status: number, code: string | null): [Action, State] {
   if (status >= 500 && status < 600) {
     return ["retry", "running"];
   }
-  // Redirects, 1xx and anything else: the endpoint is not the API. Fail closed.
+  // A redirect with a code, 1xx and anything else: the endpoint is not the API. Fail closed.
   return ["halt", "halted"];
 }
 
@@ -329,7 +345,7 @@ export function classify(
     readAccepted(decision, parsed, headers, batch, count);
   } else if (action === "pause_rate") {
     decision.retryAfter = parseRetryAfter(headers);
-  } else if (status === 400 && !batch && message.includes("client time offset")) {
+  } else if (status === 400 && action === "drop" && !batch && message.includes("client time offset")) {
     decision.clockRefused = true;
   }
   if (!decision.code) {
@@ -369,12 +385,14 @@ function describe(err: unknown): TransportError {
 }
 
 /** node:http and node:https with a keep-alive agent. Verifies TLS certificates
- * against the system store (there is no switch to turn that off, TLS 1.2 is the
- * floor) and follows no redirects: a redirect would carry the X-API-Key header to
+ * against the system store (there is no switch to turn that off, and
+ * NODE_TLS_REJECT_UNAUTHORIZED=0 does not either; TLS 1.2 is the floor) and follows no redirects: a redirect would carry the X-API-Key header to
  * wherever it points. */
 export class HttpTransport implements Transport {
   private readonly httpAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
-  private readonly httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4, minVersion: "TLSv1.2" });
+  // rejectUnauthorized is set because its default follows the environment variable
+  // NODE_TLS_REJECT_UNAUTHORIZED. A private CA still works through NODE_EXTRA_CA_CERTS.
+  private readonly httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 4, minVersion: "TLSv1.2", rejectUnauthorized: true });
 
   constructor(private readonly userAgent: string) {}
 
@@ -438,11 +456,19 @@ export class HttpTransport implements Transport {
           (reply) => {
             const chunks: Uint8Array[] = [];
             let received = 0;
+            const tooLarge = (): void => {
+              finish(() => reject(new TransportError("too_large", "The answer is larger than the SDK accepts.")));
+              request.destroy();
+            };
+            if (Number(reply.headers["content-length"]) > MAX_RESPONSE_BYTES) {
+              reply.on("error", () => undefined); // the destroy below may report itself here
+              tooLarge();
+              return;
+            }
             reply.on("data", (chunk: Uint8Array) => {
               received += chunk.length;
               if (received > MAX_RESPONSE_BYTES) {
-                finish(() => reject(new TransportError("too_large", "The answer is larger than the SDK accepts.")));
-                request.destroy();
+                tooLarge();
                 return;
               }
               chunks.push(chunk);

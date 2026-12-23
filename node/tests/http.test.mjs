@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, afterEach, beforeEach, describe, test } from "node:test";
-import { Metricsis, MetricsisAuthError, MetricsisRetryableError } from "../dist/esm/index.js";
+import { Metricsis, MetricsisRetryableError } from "../dist/esm/index.js";
 import { HttpTransport, TransportError } from "../dist/esm/transport.js";
 import { deadPort, silentServer, Stub } from "./stub.mjs";
 import { KEY, rejection } from "./support.mjs";
@@ -63,16 +63,19 @@ describe("the transport", () => {
     }
   });
 
-  test("a client that meets a redirect halts", async () => {
+  test("a client that meets a redirect keeps the events, tries again and never follows it", async () => {
     const elsewhere = await new Stub().listen();
     try {
       stub.script = Array(5).fill({ status: 307, headers: { Location: `${elsewhere.url}/v1/events` }, payload: Buffer.alloc(0) });
       const c = client(stub.url);
+      c._env.sleep = async () => undefined;
       c.track("reading", "dev-1");
       const err = await rejection(c.flush());
-      assert.ok(err instanceof MetricsisAuthError);
+      assert.ok(err instanceof MetricsisRetryableError);
       assert.equal(err.code, "HTTP_307");
-      assert.equal(c.state, "halted");
+      assert.equal(c.state, "running");
+      assert.equal(c.stats().buffered, 1);
+      assert.equal(stub.requests.length, 4);
       assert.deepEqual(elsewhere.requests, []);
     } finally {
       await elsewhere.close();
@@ -233,7 +236,7 @@ describe("TLS", () => {
     const transport = new HttpTransport("metricsis-node/test");
     try {
       assert.equal(transport.httpsAgent.options.minVersion, "TLSv1.2");
-      assert.notEqual(transport.httpsAgent.options.rejectUnauthorized, false);
+      assert.equal(transport.httpsAgent.options.rejectUnauthorized, true);
     } finally {
       transport.close();
     }

@@ -42,13 +42,24 @@ export const STATE_OF: Readonly<Record<Action, State>> = {
   pause_rate: "paused_rate",
 };
 
+// Mirrors `answers_without_a_code` in contract/contract.json; a test keeps the two
+// equal. A 3xx or 4xx without a readable error.code was written by something between
+// the SDK and the platform (a proxy, a firewall, a Wi-Fi login page): it decides
+// nothing about the events or the key, so they are kept and sent again.
+export const WITHOUT_A_CODE: {
+  readonly from: number;
+  readonly to: number;
+  readonly except: readonly number[];
+  readonly action: Action;
+} = { from: 300, to: 499, except: [402, 408, 413, 429], action: "retry" };
+
 const SAFE_ID = /^[A-Za-z0-9._-]{1,64}$/;
 const SAFE_CODE = /^[A-Z0-9_]{1,64}$/;
 const SAFE_FIELD = /^[A-Za-z0-9_.[\]-]{1,64}$/;
 // C0, DEL and C1 (U+0080 to U+009F): an 8-bit terminal acts on U+009B as on ESC [.
 const CONTROL = /[\x00-\x1f\x7f-\x9f]/g;
-// The platform refuses a clock more than 24 hours off, so a larger offset in an
-// answer is not the platform's: it would only push event times out of range.
+// The contract takes no offset over 24 hours from an answer: a wrong one would push
+// event times out of range. A clock that far off is learned from GET /v1/time instead.
 const MAX_OFFSET_MS = 86_400_000;
 
 export interface TransportResponse {
@@ -72,6 +83,8 @@ export interface Transport {
   /** Optional: GET without a body. Without it the clock check (GET /v1/time) is
    * skipped. The caller sends no API key with it. */
   get?(url: string, headers: Readonly<Record<string, string>>, timeoutMs: number): Promise<TransportResponse>;
+  /** Optional: gives up every request still running. Called when the visitor opts out. */
+  abort?(): void;
 }
 
 /** The request did not produce an answer. The text never includes the URL or any
@@ -132,6 +145,10 @@ export function parseRetryAfter(headers: Readonly<Record<string, string>>): numb
 }
 
 function lookup(status: number, code: string | null): Action {
+  const rule = WITHOUT_A_CODE;
+  if (code === null && status >= rule.from && status <= rule.to && !rule.except.includes(status)) {
+    return rule.action;
+  }
   let generic: Action | null = null;
   for (const [rowStatus, rowCode, action] of STATUS_TABLE) {
     if (rowStatus !== status) {
@@ -153,8 +170,8 @@ function lookup(status: number, code: string | null): Action {
   if (status >= 500 && status < 600) {
     return "retry";
   }
-  // Status 0 is "no answer" (the transport failed): try again. Redirects, 1xx and
-  // anything else: the endpoint is not the API. Fail closed.
+  // Status 0 is "no answer" (the transport failed): try again. A redirect with a code,
+  // 1xx and anything else: the endpoint is not the API. Fail closed.
   return status === 0 ? "retry" : "halt";
 }
 
@@ -312,7 +329,7 @@ export function classify(
     readAccepted(decision, parsed, headers, batch, count);
   } else if (action === "pause_rate") {
     decision.retryAfter = parseRetryAfter(headers);
-  } else if (status === 400 && !batch && message.includes("client time offset")) {
+  } else if (status === 400 && action === "drop" && !batch && message.includes("client time offset")) {
     decision.clockRefused = true;
   }
   if (!decision.code) {
@@ -329,7 +346,7 @@ export function classify(
  * - `credentials: "omit"`: no cookie of the page's site goes to the API.
  * - `redirect: "manual"`: a redirect would carry the X-API-Key header to wherever it
  *   points. A browser answers `opaqueredirect` (status 0), Node answers the 3xx
- *   itself; both are reported as a redirect status, which the client halts on.
+ *   itself; both are reported as a redirect status, which the client tries again.
  * - `referrerPolicy: "no-referrer"` and `cache: "no-store"`: the page's address is not
  *   sent along, and an answer is never reused for another event.
  *
@@ -337,6 +354,8 @@ export function classify(
  * `keepalive`. It carries only the headers it is given, so a GET with `Accept` alone
  * needs no CORS preflight. */
 export class FetchTransport implements Transport {
+  private readonly running = new Set<AbortController>();
+
   post(
     url: string,
     headers: Readonly<Record<string, string>>,
@@ -344,15 +363,55 @@ export class FetchTransport implements Transport {
     timeoutMs: number,
     keepalive: boolean,
   ): Promise<TransportResponse> {
-    return request("POST", url, headers, body, timeoutMs, keepalive);
+    return request(this.running, "POST", url, headers, body, timeoutMs, keepalive);
   }
 
   get(url: string, headers: Readonly<Record<string, string>>, timeoutMs: number): Promise<TransportResponse> {
-    return request("GET", url, headers, undefined, timeoutMs, false);
+    return request(this.running, "GET", url, headers, undefined, timeoutMs, false);
+  }
+
+  abort(): void {
+    for (const controller of this.running) {
+      controller.abort();
+    }
   }
 }
 
+/** The answer's body, or null as soon as it is over the limit: the rest is not read. */
+async function readBody(reply: Response): Promise<Uint8Array | null> {
+  if (Number(reply.headers.get("content-length")) > MAX_RESPONSE_BYTES) {
+    return null;
+  }
+  const reader = reply.body?.getReader();
+  if (reader === undefined) {
+    // No stream (an empty body, or a runtime without them): only the whole can be read.
+    const whole = new Uint8Array(await reply.arrayBuffer());
+    return whole.length > MAX_RESPONSE_BYTES ? null : whole;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    size += value.length;
+    if (size > MAX_RESPONSE_BYTES) {
+      return null;
+    }
+    chunks.push(value);
+  }
+  const data = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, at);
+    at += chunk.length;
+  }
+  return data;
+}
+
 async function request(
+  running: Set<AbortController>,
   method: "GET" | "POST",
   url: string,
   headers: Readonly<Record<string, string>>,
@@ -364,6 +423,7 @@ async function request(
     throw new TransportError("unsupported", "This environment has no fetch.");
   }
   const controller = new AbortController();
+  running.add(controller);
   const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
   // The error's own text is never used: some runtimes put the URL in it. A browser
   // does not say why a request failed (offline, blocked by CORS, refused certificate).
@@ -392,14 +452,15 @@ async function request(
     if (reply.type === "opaqueredirect") {
       return { status: 302, headers: {}, body: new Uint8Array(0) };
     }
-    let data: Uint8Array;
+    let data: Uint8Array | null;
     try {
       // A half answer must not be read as a decision about the events.
-      data = new Uint8Array(await reply.arrayBuffer());
+      data = await readBody(reply);
     } catch {
       throw failed();
     }
-    if (data.length > MAX_RESPONSE_BYTES) {
+    if (data === null) {
+      controller.abort();
       throw new TransportError("too_large", "The answer is too large.");
     }
     const lower: Record<string, string> = Object.create(null) as Record<string, string>;
@@ -409,5 +470,6 @@ async function request(
     return { status: reply.status, headers: lower, body: data };
   } finally {
     clearTimeout(timer);
+    running.delete(controller);
   }
 }

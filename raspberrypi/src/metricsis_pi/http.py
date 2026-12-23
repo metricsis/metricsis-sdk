@@ -49,12 +49,15 @@ class HTTPTransport:
     def bind(self, api_key: _Secret) -> None:
         self._key = api_key
 
-    def send(self, events: List[BufferedEvent], offset_seconds: float) -> SendOutcome:
+    def send(self, events: List[BufferedEvent], offset_seconds: float,
+             left: Optional[Callable[[], float]] = None) -> SendOutcome:
+        """``left`` gives the seconds the caller still has; no request outlasts it."""
         outcome = SendOutcome()
-        self._send_range(events, list(range(len(events))), offset_seconds, outcome)
+        self._send_range(events, list(range(len(events))), offset_seconds, outcome, left)
         return outcome
 
-    def server_skew_ms(self, wall_clock: Callable[[], float]) -> Tuple[Optional[int], Optional[ErrorInfo]]:
+    def server_skew_ms(self, wall_clock: Callable[[], float],
+                       timeout: Optional[float] = None) -> Tuple[Optional[int], Optional[ErrorInfo]]:
         """Asks ``GET /v1/time`` how far the device clock is from the server's
         (server minus device, in ms: positive means the device is behind). The
         request spends no event and carries no API key and no custom header
@@ -69,7 +72,8 @@ class HTTPTransport:
             return None, None
         try:
             sent_ms = int(wall_clock() * 1000)
-            reply = get(self._endpoint + TIME_PATH, {"Accept": "application/json"}, self._timeout)
+            reply = get(self._endpoint + TIME_PATH, {"Accept": "application/json"},
+                        self._timeout if timeout is None else min(timeout, self._timeout))
             received_ms = int(wall_clock() * 1000)
         except TransportError as err:
             return None, ErrorInfo("SDK_NETWORK_ERROR", err.message)
@@ -84,7 +88,7 @@ class HTTPTransport:
     # ---------------------------------------------------------------- inside
 
     def _send_range(self, events: List[BufferedEvent], indices: List[int], offset_seconds: float,
-                    outcome: SendOutcome) -> None:
+                    outcome: SendOutcome, left: Optional[Callable[[], float]]) -> None:
         if outcome.state != "running":
             # An earlier half was refused for a reason that applies to this one too.
             outcome.retry.extend(indices)
@@ -92,15 +96,26 @@ class HTTPTransport:
         body = b'{"events":[' + b",".join(events[i].to_json(offset_seconds) for i in indices) + b"]}"
         headers = {contract.KEY_HEADER: self._key.reveal(), "Content-Type": "application/json",
                    "Accept": "application/json"}
+        # Twice the request timeout for a batch, plus the body's own time on
+        # the wire: a large queue replay on a slow line must not be cut and
+        # resent whole on every attempt. The caller's own deadline still cuts it.
+        timeout = body_timeout(self._timeout * 2, len(body))
+        if left is not None:
+            timeout = min(timeout, left())
+            if timeout <= 0:
+                outcome.retry.extend(indices)
+                outcome.error = ErrorInfo("SDK_DEADLINE", "The flush ran out of time.")
+                return
         try:
-            # Twice the request timeout for a batch, plus the body's own time on
-            # the wire: a large queue replay on a slow line must not be cut and
-            # resent whole on every attempt.
-            reply = self._poster.post(self._endpoint + contract.PATH_BATCH, headers, body,  # type: ignore[attr-defined]
-                                      body_timeout(self._timeout * 2, len(body)))
+            reply = self._poster.post(self._endpoint + contract.PATH_BATCH, headers, body, timeout)  # type: ignore[attr-defined]
         except TransportError as err:
             outcome.retry.extend(indices)
             outcome.error = ErrorInfo("SDK_NETWORK_ERROR", err.message)
+            return
+        except Exception:  # noqa: BLE001 - a poster of the caller's own may raise anything
+            # The exception's text is not used: it could carry request details.
+            outcome.retry.extend(indices)
+            outcome.error = ErrorInfo("SDK_NETWORK_ERROR", "The request failed.")
             return
         lowered: Mapping[str, str] = {k.lower(): v for k, v in reply.headers.items()}
         decision = classify(reply.status, lowered, reply.body, True, len(indices))
@@ -125,8 +140,8 @@ class HTTPTransport:
                 outcome.dropped.append((indices[0], error.code, error.message))
                 return
             half = len(indices) // 2
-            self._send_range(events, indices[:half], offset_seconds, outcome)
-            self._send_range(events, indices[half:], offset_seconds, outcome)
+            self._send_range(events, indices[:half], offset_seconds, outcome, left)
+            self._send_range(events, indices[half:], offset_seconds, outcome, left)
             return
         if decision.action == ACTION_DROP:
             outcome.dropped.extend((index, error.code, error.message) for index in indices)

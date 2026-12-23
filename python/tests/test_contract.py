@@ -11,7 +11,7 @@ from support import CONTRACT, VECTORS, KEY  # noqa: F401  (support also sets sys
 from metricsis import MetricsisClient, MetricsisConfigError, contract
 from metricsis import buffer as buffer_module
 from metricsis import clock as clock_module
-from metricsis import event, ulid
+from metricsis import event, transport, ulid
 from metricsis.client import _validate_config
 from metricsis.transport import STATUS_TABLE, classify
 
@@ -72,6 +72,22 @@ class ConstantsMatchTheContract(unittest.TestCase):
                 self.assertIsNone(row[1], "an extra row must be a status-only fallback: %r" % (row,))
         self.assertEqual(CONTRACT["states"], ["running", "paused_rate", "paused_plan", "halted", "closed"])
         self.assertEqual(CONTRACT["batch_error_codes"], {"VALIDATION_FAILED": "drop", "INTERNAL_ERROR": "drop", "QUEUE_FULL": "requeue"})
+
+    def test_answers_without_a_code(self):
+        rule = CONTRACT["answers_without_a_code"]
+        self.assertEqual({k: v for k, v in rule.items() if k != "note"}, {
+            "from_status": transport.WITHOUT_CODE_FROM_STATUS, "to_status": transport.WITHOUT_CODE_TO_STATUS,
+            "except": list(transport.WITHOUT_CODE_EXCEPT), "action": "retry", "state": "running"})
+        table = {}
+        for row in CONTRACT["status_table"]:
+            table.setdefault(row["status"], (row["action"], row["state"]))
+        for status in range(rule["from_status"], rule["to_status"] + 1):
+            got = transport.classify(status, {}, b"<html>", True, 2)
+            expected = table[status] if status in rule["except"] else (rule["action"], rule["state"])
+            self.assertEqual((got.action, got.state, got.code), expected + ("HTTP_%d" % status,), status)
+        for status in (rule["from_status"] - 1, 307):
+            got = transport.classify(status, {}, b'{"error":{"code":"X"}}', True, 1)
+            self.assertEqual(got.action, "halt", "outside the rule")
 
 
 class Validation(unittest.TestCase):

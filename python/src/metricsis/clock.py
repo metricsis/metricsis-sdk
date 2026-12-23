@@ -11,8 +11,8 @@ logs one warning per check.
 
 The single-event probe is the fallback when the check gets no answer (an older
 server, a rate limit, no network): the first event goes out alone with
-``X-Client-Time`` and the answer carries the offset. The server refuses that when
-the clock is more than 24 hours off, which is why the check comes first. Until a
+``X-Client-Time`` and the answer carries the offset. No more than 24 hours is taken
+from that answer, which is why the check comes first. Until a
 measurement succeeds the device clock is the only reference and ``source`` says so.
 """
 
@@ -109,6 +109,11 @@ class ClockSync:
         self._retry_at: float = 0.0
         self._by_check = False
         self._next_check_at: Optional[float] = None
+
+    def reset_lock(self) -> None:
+        """Replaces the lock in a forked child, where the parent's lock may have
+        been held by a thread that does not exist there."""
+        self._lock = threading.Lock()
 
     @property
     def offset_ms(self) -> Optional[int]:

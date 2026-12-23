@@ -385,13 +385,18 @@ class MetricsisClient:
                                                self._time(), self._session_payload())[1]
             event_id, more = self._append_locked(event_type, device_id, moment, raw)
             dropped += more
-            self._ensure_thread_locked()
+            started = self._ensure_thread_locked()
         self._count("tracked")
         if dropped:
             self._count("dropped_overflow", dropped)
             self._throttled("overflow", logging.WARNING,
                             "metricsis: the buffer is full, the oldest events are being dropped "
                             "(dropped_overflow in stats())")
+        if not started:
+            self._count("internal_errors")
+            self._throttled("thread-start", logging.ERROR,
+                            "metricsis: the background thread could not be started; events stay in the "
+                            "buffer and the next track() tries again")
         if len(self._buffer) >= self._flush_size and self._state == "running":
             self._wake.set()
         return event_id
@@ -653,13 +658,14 @@ class MetricsisClient:
     def _is_clock_fault(self, probe: BufferedEvent, decision: Decision) -> bool:
         """Whether a 400 on the first single send is the device clock's fault.
 
-        The server either refuses the offset itself (more than 24 hours), or, when
+        The platform refuses no event for its clock any more; an older one either
+        refuses the offset itself (more than 24 hours), or, when
         the clock runs ahead, refuses the event's time as too far in the future
         before it ever looks at the offset. In that second case the event's time
         is within bounds by the device's own clock, which is how it is told apart
         from an event whose time is bad on its own.
         """
-        if decision.status != 400:
+        if decision.status != 400 or decision.action != ACTION_DROP:
             return False
         if decision.clock_refused:
             return True
@@ -822,12 +828,19 @@ class MetricsisClient:
 
     # ------------------------------------------------------------ background
 
-    def _ensure_thread_locked(self) -> None:
+    def _ensure_thread_locked(self) -> bool:
+        """False when the thread is needed and the system would not start one (a
+        limit on threads or memory). It is remembered only once it runs, so the
+        next track() tries again and close() never joins one that did not start."""
         if not self._background or self._thread is not None or not self._accepting:
-            return
+            return True
         thread = threading.Thread(target=self._run, name="metricsis-flush", daemon=True)
+        try:
+            thread.start()
+        except (RuntimeError, MemoryError):
+            return False
         self._thread = thread
-        thread.start()
+        return True
 
     def _run(self) -> None:
         while not self._closing.is_set():
@@ -893,12 +906,16 @@ class MetricsisClient:
     def _after_fork_in_child(self) -> None:
         """A forked child owns no thread and may inherit locks held by threads
         that do not exist there. It starts clean: new locks, a new boot id, an
-        empty buffer (the parent still holds and sends its own events)."""
+        empty buffer (the parent still holds and sends its own events) and an id
+        factory of its own (a copy would count up from the parent's last id and
+        could mint the parent's next one)."""
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
         self._stats_lock = threading.Lock()
         self._buffer.reset_lock()
         self._buffer.clear()
+        self._ulid = UlidFactory()
+        self._clock.reset_lock()
         self._wake = threading.Event()
         self._closing = threading.Event()
         self._thread = None

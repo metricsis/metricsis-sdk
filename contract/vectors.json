@@ -1199,15 +1199,15 @@
       }
     },
     {
-      "name": "401 with no body",
+      "name": "401 with no body is not the platform: tried again",
       "status": 401,
       "headers": {},
       "body": "",
       "batch": true,
       "count": 1,
       "expect": {
-        "action": "halt",
-        "state": "halted",
+        "action": "retry",
+        "state": "running",
         "code": "HTTP_401"
       }
     },
@@ -1590,28 +1590,28 @@
       }
     },
     {
-      "name": "301 is the wrong endpoint: halt, never follow",
+      "name": "301 without a code is tried again, never followed",
       "status": 301,
       "headers": {},
       "body": "",
       "batch": true,
       "count": 1,
       "expect": {
-        "action": "halt",
-        "state": "halted",
+        "action": "retry",
+        "state": "running",
         "code": "HTTP_301"
       }
     },
     {
-      "name": "302 halts too",
+      "name": "302 to a login page is tried again",
       "status": 302,
       "headers": {},
       "body": "",
       "batch": true,
       "count": 1,
       "expect": {
-        "action": "halt",
-        "state": "halted"
+        "action": "retry",
+        "state": "running"
       }
     },
     {
@@ -1635,15 +1635,80 @@
       }
     },
     {
-      "name": "418 is dropped",
+      "name": "418 without a code is tried again",
       "status": 418,
       "headers": {},
       "body": "",
       "batch": true,
       "count": 1,
       "expect": {
-        "action": "drop",
+        "action": "retry",
         "state": "running"
+      }
+    },
+    {
+      "name": "403 page of a firewall is tried again",
+      "status": 403,
+      "headers": {},
+      "body": "<html>Access denied</html>",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "state": "running",
+        "code": "HTTP_403"
+      }
+    },
+    {
+      "name": "404 page of a proxy is tried again",
+      "status": 404,
+      "headers": {},
+      "body": "<html>not found</html>",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "state": "running",
+        "code": "HTTP_404"
+      }
+    },
+    {
+      "name": "400 with JSON that has no code is tried again",
+      "status": 400,
+      "headers": {},
+      "body": {"message": "bad request"},
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "retry",
+        "state": "running",
+        "code": "HTTP_400"
+      }
+    },
+    {
+      "name": "413 page of a proxy still splits",
+      "status": 413,
+      "headers": {},
+      "body": "<html>too large</html>",
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "split",
+        "state": "running",
+        "code": "HTTP_413"
+      }
+    },
+    {
+      "name": "307 with a code we do not know halts",
+      "status": 307,
+      "headers": {},
+      "body": {"error": {"code": "SOMETHING", "message": "x"}},
+      "batch": true,
+      "count": 1,
+      "expect": {
+        "action": "halt",
+        "state": "halted",
+        "code": "SOMETHING"
       }
     },
     {

@@ -14,7 +14,7 @@ import urllib.error
 from stub import Stub, silent_server
 from support import KEY, make_client  # noqa: F401
 
-from metricsis import MetricsisAuthError, MetricsisClient, MetricsisRetryableError
+from metricsis import MetricsisClient, MetricsisRetryableError
 from metricsis.transport import TransportError, UrllibTransport
 
 
@@ -94,16 +94,17 @@ class Transport(unittest.TestCase):
         self.assertEqual(reply.status, 302)
         self.assertEqual(elsewhere.requests, [])
 
-    def test_a_client_that_meets_a_redirect_halts(self):
+    def test_a_client_that_meets_a_redirect_keeps_its_events_and_does_not_follow(self):
         elsewhere = Stub()
         self.addCleanup(elsewhere.stop)
         self.stub.default = (307, {"Location": elsewhere.url + "/v1/events"}, b"")
-        client = MetricsisClient(KEY, self.stub.url, allow_insecure_http=True, background=False, session_start_event=False)
+        client = MetricsisClient(KEY, self.stub.url, allow_insecure_http=True, background=False, session_start_event=False,
+                                 max_retries=0)
         client.track("reading", "dev-1")
-        with self.assertRaises(MetricsisAuthError) as ctx:
+        with self.assertRaises(MetricsisRetryableError) as ctx:
             client.flush()
         self.assertEqual(ctx.exception.code, "HTTP_307")
-        self.assertEqual(client.state, "halted")
+        self.assertEqual((client.state, client.stats()["buffered"]), ("running", 1))
         self.assertEqual(elsewhere.requests, [])
 
     def test_an_oversized_answer_is_refused(self):
@@ -121,6 +122,42 @@ class Transport(unittest.TestCase):
         self.assertEqual(ctx.exception.kind, "timeout")
         self.assertLess(time.monotonic() - started, 3)
         self.assertNotIn(KEY, ctx.exception.message)
+
+    def test_a_server_that_answers_a_byte_at_a_time_is_cut_at_the_timeout(self):
+        # A socket timeout bounds one read, so each byte used to start it anew.
+        def drip(*parts):
+            def answer(handler):
+                try:
+                    for part in parts:
+                        handler.wfile.write(part)
+                        handler.wfile.flush()
+                    for _ in range(40):
+                        handler.wfile.write(b"x")
+                        handler.wfile.flush()
+                        time.sleep(0.1)
+                except OSError:
+                    pass
+            return answer
+
+        head = b"HTTP/1.1 202 Accepted\r\n"
+        for name, answer in (("body", drip(head, b"Content-Length: 40\r\n\r\n")), ("headers", drip(head, b"X-Slow: "))):
+            for method in ("post", "get"):
+                with self.subTest(name + " of a " + method):
+                    self.stub.script = self.stub.get_script = [(202, {}, answer)]
+                    started = time.monotonic()
+                    with self.assertRaises(TransportError) as ctx:
+                        if method == "post":
+                            self.transport.post(self.stub.url + "/v1/events", {}, b"{}", 0.5)
+                        else:
+                            self.transport.get(self.stub.url + "/v1/time", {}, 0.5)
+                    self.assertEqual(ctx.exception.kind, "timeout")
+                    self.assertLess(time.monotonic() - started, 2)
+
+    def test_a_large_body_arrives_whole(self):
+        body = os.urandom(1024 * 1024 + 7)
+        self.stub.script = [(200, {}, {"data": {}})]
+        self.assertEqual(self.transport.post(self.stub.url + "/v1/events", {}, body, 10).status, 200)
+        self.assertEqual(self.stub.requests[0]["body"], body)
 
     def test_a_refused_connection_is_a_transport_error_without_secrets(self):
         import socket

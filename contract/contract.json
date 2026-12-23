@@ -82,6 +82,11 @@
     "other_5xx": {"action": "retry", "state": "running"},
     "other": {"action": "halt", "state": "halted"}
   },
+  "answers_without_a_code": {
+    "note": "A 3xx or 4xx without a readable error.code was not written by the platform but by something in between (a proxy, a firewall, a Wi-Fi login page): it decides nothing about the events or the key. Checked before status_table. The redirect itself is never followed.",
+    "from_status": 300, "to_status": 499, "except": [402, 408, 413, 429],
+    "action": "retry", "state": "running"
+  },
   "batch_error_codes": {
     "VALIDATION_FAILED": "drop",
     "INTERNAL_ERROR": "drop",

@@ -117,9 +117,21 @@ tries again an hour later.
 `client.state` is `running`, `paused_rate` (429), `paused_plan` (402, or a
 suspended account), `halted` (the key was refused) or `closed`.
 `client.last_error` has the code, the message and the `request_id` support
-needs. `client.stats()` returns counters for a health check: `delivered`,
+needs. A redirect or a 4xx answer without an `error.code` was not written by
+the platform but by something in between (a proxy, a firewall, a Wi-Fi login
+page): the events are kept and retried, the state stays `running`, no redirect
+is followed, and `last_error.code` is `HTTP_` and the status, for example
+`HTTP_302`. If it stays there, check the network and `endpoint`.
+`client.stats()` returns counters for a health check: `delivered`,
 `rejected`, `queued` (on disk), `buffered` (in memory), `spilled`, `replayed`,
 `dropped_overflow`, `dropped_oversize`, `corrupt_skipped`, `clock_offset_ms`.
+
+`flush(timeout=)` and `close()` (5 seconds unless `close_timeout` says
+otherwise) are bounded: when the time is up they do not wait for a request under
+way. `close()` then writes every event that has no confirmation yet to the disk
+queue, the ones in that request included, and the next start sends them; the
+platform drops the ones it already has by their ids. Only the host name lookup
+is outside this limit: the operating system has its own for that.
 
 ### The disk queue
 
@@ -132,8 +144,11 @@ hash, so the key cannot be read back from the name. Both files are written with
 
 - a power cut loses at most the batch being written at that moment, plus what
   was tracked since the last send attempt (at most `flush_interval`, 10
-  seconds by default). A line cut short by the power cut is recognised and
-  skipped on the next start, and counted in `corrupt_skipped`.
+  seconds by default). A line that is cut short or damaged is recognised and
+  skipped, and counted in `corrupt_skipped`; the events after it are sent.
+- a write that fails (a full or failing card) is undone, logged once a minute at
+  most, and its events stay in memory, where the next attempt finds them. Events
+  still in memory when the process ends are lost then, and `close()` logs how many.
 - the queue keeps at most `queue_max_bytes` (50 MB by default). Past that the
   oldest events are dropped and counted in `dropped_overflow`: for readings
   the newest matter most, and a full SD card stops the whole device.
@@ -141,13 +156,22 @@ hash, so the key cannot be read back from the name. Both files are written with
   it alone is not written: it is counted in `dropped_oversize`, logged once a
   minute at most, and every other queued event is kept.
 
-The directory and its files belong to the user the client runs as and to no
-one else: the client makes the directory `0700` (an existing one is tightened)
-and its files `0600`, whatever the umask. It refuses to start
-(`MetricsisConfigError`) when the directory or a file in it belongs to another
-user, when a file is a symbolic link, or when a file is writable by every user:
-whoever can write the queue can put events into the project under the device's
-key.
+The queue's files are `0600`, whatever the umask, and a directory the client
+creates is `0700`. The client never changes the permissions of a directory that
+was there already. It refuses to start (`MetricsisConfigError`) when the
+directory or a file in it belongs to another user, when the directory is
+writable by the group or by others (`/tmp` itself included), when a file is a
+symbolic link, or when a file is writable by every user: whoever can write the
+queue can put events into the project under the device's key. A directory that
+others can only read (`0755`) is accepted: they see the file names, not the
+events. If the client refuses yours, give the queue a directory of its own or run
+`chmod go-w` on it.
+
+After `os.fork()` the disk queue stays with the parent process. A client used in
+the child keeps its events in memory only and logs one warning that says so; the
+events from before the fork stay with the parent, and an MQTT connection is not
+shared (the child opens its own). To keep a child's events on disk, create a
+client with its own `queue_dir` there.
 
 A client reads and sends only its own key's files. The files of another key,
 and the `events.ndjson` written by SDK versions before this one, are never
@@ -279,14 +303,18 @@ client = DeviceClient("mts_k_...", transport=transport, queue_dir="queue")
   default; pass the broker's own value if it was changed) is dropped alone and
   counted as rejected with `SDK_MQTT_MESSAGE_TOO_LARGE`
   (`stats()["mqtt_too_large"]`, the `on_rejected` hook), and the rest of the
-  queue goes on. Send events that large over HTTPS.
+  queue goes on. Send events that large over HTTPS. An event queued over HTTPS
+  whose device id cannot be part of a topic (it holds a `/`, for example) is
+  dropped the same way, with `SDK_MQTT_DEVICE_ID`.
 - **The broker's confirmation is not the platform's.** The broker confirms
   every message it receives, and the platform can still drop it afterwards
   without telling the device: on a plan without MQTT, or when the month's
   events are used up. That is why `stats()` reports `handed_to_broker`, and
   why HTTPS stays the default: there a refusal is an answer you can see.
 - TLS is on by default and certificates are always verified (`ca_certs=` for
-  a broker with its own certificate authority). Plain MQTT on port 1883 sends
+  a broker with its own certificate authority; a file that cannot be read or
+  holds no certificate raises `MetricsisConfigError` when the transport is
+  created). Plain MQTT on port 1883 sends
   the key unencrypted and needs `tls=False, allow_insecure_mqtt=True`.
 - A refused connection is logged with its reason, for a certificate the
   check's own words (`SSLCertVerificationError: Missing Authority Key

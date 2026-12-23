@@ -8,11 +8,13 @@ default, standard-library only.
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import re
 import socket
 import ssl
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -56,14 +58,23 @@ STATUS_TABLE: Tuple[Tuple[int, Optional[str], str, str], ...] = (
     (503, None, ACTION_RETRY, "running"),
 )
 
+# Mirrors ``answers_without_a_code`` in contract/contract.json (the same test):
+# every refusal of the platform's carries an error.code, so a 3xx or 4xx without
+# one was written by something in between (a proxy, a firewall, a Wi-Fi login
+# page). It decides nothing about the events or the key: they are tried again.
+# The excepted statuses mean the same whoever sends them.
+WITHOUT_CODE_FROM_STATUS = 300
+WITHOUT_CODE_TO_STATUS = 499
+WITHOUT_CODE_EXCEPT = (402, 408, 413, 429)
+
 BATCH_ERROR_CODES: Mapping[str, str] = {
     "VALIDATION_FAILED": "drop",
     "INTERNAL_ERROR": "drop",
     "QUEUE_FULL": "requeue",
 }
 
-# The platform refuses a clock more than 24 hours off, so a larger offset in an answer
-# is not the platform's: applying it would only push event times out of range.
+# The contract takes no offset over 24 hours from an answer: a wrong one would push
+# event times out of range. The clock check (GET /v1/time) is what measures those.
 _MAX_OFFSET_MS = 86_400_000
 
 # The server reads an ingest body for 10 s plus its size at 16 KiB/s (10 minutes
@@ -148,6 +159,9 @@ def parse_retry_after(headers: Mapping[str, str]) -> float:
 
 
 def _lookup(status: int, code: Optional[str]) -> Tuple[str, str]:
+    if (code is None and WITHOUT_CODE_FROM_STATUS <= status <= WITHOUT_CODE_TO_STATUS
+            and status not in WITHOUT_CODE_EXCEPT):
+        return ACTION_RETRY, "running"
     generic: Optional[Tuple[str, str]] = None
     for row_status, row_code, action, state in STATUS_TABLE:
         if row_status != status:
@@ -162,7 +176,8 @@ def _lookup(status: int, code: Optional[str]) -> Tuple[str, str]:
         return ACTION_DROP, "running"
     if 500 <= status < 600:
         return ACTION_RETRY, "running"
-    # Redirects, 1xx and anything else: the endpoint is not the API. Fail closed.
+    # A redirect with a code, 1xx and anything else: the endpoint is not the API.
+    # Fail closed.
     return ACTION_HALT, "halted"
 
 
@@ -217,7 +232,7 @@ def classify(status: int, headers: Mapping[str, str], body: bytes, batch: bool,
         _read_accepted(decision, parsed, headers, batch, count)
     elif action == ACTION_PAUSE_RATE:
         decision.retry_after = parse_retry_after(headers)
-    elif (status == 400 and not batch and "client time offset" in message):
+    elif (status == 400 and action == ACTION_DROP and not batch and "client time offset" in message):
         decision.clock_refused = True
     if not decision.code:
         decision.code = _fallback_code(status)
@@ -293,21 +308,134 @@ def _read_accepted(decision: Decision, parsed: Optional[Mapping[str, object]],
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """A redirect would carry the X-API-Key header to wherever it points. The
-    API never redirects, so a 3xx is treated as a configuration fault."""
+    API never redirects, so a 3xx is an answer like any other (``classify``)."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
         return None
 
 
+class _Deadline:
+    """When a request must be over. A socket timeout bounds one read or write, so
+    a server that sends a byte now and then could hold a request forever; every
+    socket operation of a request gets the time that is left of the whole."""
+
+    def __init__(self, timeout: float) -> None:
+        self._end = time.monotonic() + timeout
+
+    def left(self) -> float:
+        left = self._end - time.monotonic()
+        if left <= 0:
+            raise socket.timeout("timed out")
+        return left
+
+
+class _DeadlineReader(io.RawIOBase):
+    """The raw reading end of a socket, each read bounded by the deadline."""
+
+    def __init__(self, sock: socket.socket, deadline: _Deadline) -> None:
+        super().__init__()
+        self._sock = sock
+        self._deadline = deadline
+        # The socket's own file object: it keeps the socket open until it is
+        # closed itself, which urllib relies on.
+        self._raw = sock.makefile("rb", buffering=0)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer):  # type: ignore[no-untyped-def]
+        self._sock.settimeout(self._deadline.left())
+        return self._raw.readinto(buffer)  # type: ignore[attr-defined]
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _DeadlineFiles:
+    """What http.client.HTTPResponse asks of a socket: ``makefile``."""
+
+    def __init__(self, sock: socket.socket, deadline: _Deadline) -> None:
+        self._sock = sock
+        self._deadline = deadline
+
+    def makefile(self, mode: str = "rb", *args: object, **kwargs: object) -> io.BufferedReader:
+        return io.BufferedReader(_DeadlineReader(self._sock, self._deadline))
+
+
+# One TLS record: a larger write would be several, each with the whole time left.
+_SEND_BYTES = 16 * 1024
+
+
+class _DeadlineConnection(http.client.HTTPConnection):
+    """An HTTP connection whose ``timeout`` bounds the whole request: connecting
+    to any of the host's addresses, the TLS handshake, sending, and reading the
+    headers and the body. Only the name lookup is left to the operating system,
+    which has its own limit."""
+
+    def __init__(self, host: str, *args: object, **kwargs: object) -> None:
+        super().__init__(host, *args, **kwargs)  # type: ignore[arg-type]
+        self._deadline = _Deadline(self.timeout)  # type: ignore[arg-type]
+        self._create_connection = self._connect_any
+
+    def _connect_any(self, address, timeout=None, source_address=None):  # type: ignore[no-untyped-def]
+        failure: Optional[OSError] = None
+        for family, kind, proto, _name, target in socket.getaddrinfo(address[0], address[1], 0, socket.SOCK_STREAM):
+            sock = None
+            try:
+                sock = socket.socket(family, kind, proto)
+                sock.settimeout(self._deadline.left())
+                sock.connect(target)
+                # The TLS handshake that follows takes this timeout over.
+                sock.settimeout(self._deadline.left())
+                return sock
+            except OSError as err:
+                failure = err
+                if sock is not None:
+                    sock.close()
+        raise failure if failure is not None else OSError("no address for the host")
+
+    def send(self, data):  # type: ignore[no-untyped-def]
+        if self.sock is None:
+            self.connect()
+        view = memoryview(data)
+        for start in range(0, len(view), _SEND_BYTES):
+            self.sock.settimeout(self._deadline.left())
+            super().send(view[start:start + _SEND_BYTES])
+
+    def response_class(self, sock, *args, **kwargs):  # type: ignore[no-untyped-def]
+        return http.client.HTTPResponse(_DeadlineFiles(sock, self._deadline), *args, **kwargs)  # type: ignore[arg-type]
+
+
+class _DeadlineTLSConnection(_DeadlineConnection, http.client.HTTPSConnection):
+    """The same over TLS."""
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):  # type: ignore[no-untyped-def]
+        return self.do_open(_DeadlineConnection, req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, context: ssl.SSLContext) -> None:
+        super().__init__(context=context)
+        self._tls = context
+
+    def https_open(self, req):  # type: ignore[no-untyped-def]
+        return self.do_open(_DeadlineTLSConnection, req, context=self._tls)
+
+
 class UrllibTransport:
-    """Standard-library HTTP. Verifies TLS certificates against the system store,
+    """Standard-library HTTP. A request's timeout bounds all of it, however slowly
+    the other side answers. Verifies TLS certificates against the system store,
     or against ``ca_bundle`` (a PEM file) when one is given, and follows no
     redirects. There is no switch to turn verification off."""
 
     def __init__(self, user_agent: str, ca_bundle: Optional[Union[str, "os.PathLike[str]"]] = None) -> None:
         context = tls_context(ca_bundle)
         self._opener = urllib.request.build_opener(
-            _NoRedirect(), urllib.request.HTTPSHandler(context=context))
+            _NoRedirect(), _HTTPHandler(), _HTTPSHandler(context))
         self._user_agent = user_agent
 
     def post(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> Response:
@@ -349,6 +477,8 @@ class UrllibTransport:
         read = getattr(stream, "read")
         try:
             body = read(contract.MAX_RESPONSE_BYTES + 1)
+        except (socket.timeout, TimeoutError):
+            raise TransportError("timeout", "The request timed out.") from None
         except (http.client.HTTPException, OSError):
             raise TransportError("connection", "The connection failed while reading the answer.") from None
         if len(body) > contract.MAX_RESPONSE_BYTES:

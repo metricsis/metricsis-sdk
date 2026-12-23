@@ -148,6 +148,8 @@ interface Flight {
   current: BufferedEvent[];
   pending: BufferedEvent[][];
   deferred: BufferedEvent[];
+  /** The visitor opted out meanwhile: nothing of it is sent again or kept. */
+  withdrawn: boolean;
 }
 
 const OPTION_NAMES = new Set([
@@ -405,14 +407,23 @@ export class Metricsis {
 
   /** Stops tracking for this visitor and forgets what was waiting to be sent. The
    * choice is kept in localStorage, so it holds after a reload and in other tabs of the
-   * site; call `optIn()` to undo it. Events already on their way to the platform
-   * cannot be recalled. */
+   * site; call `optIn()` to undo it. Nothing is sent after it: a request on its way is
+   * aborted, though the platform may already have received it. */
   optOut(): void {
     this.#optedOut = true;
     this.#writeOptOut(true);
-    this.#buffer.clear();
+    this.#withdraw();
     this.#discardQueue();
+  }
+
+  /** Forgets what waits in memory and stops the flush that is running. */
+  #withdraw(): void {
+    this.#buffer.clear();
     this.#cancelTimer();
+    if (this.#flight !== null) {
+      this.#flight.withdrawn = true;
+    }
+    this.#transport.abort?.();
   }
 
   /** Allows tracking again after `optOut()`. */
@@ -574,11 +585,11 @@ export class Metricsis {
 
   /** Writes `pending` as this tab's share of the stored queue (the events delivered
    * since are removed from it). Never throws: a queue that cannot be written must not
-   * stop ingestion. */
-  #writeQueue(pending: readonly BufferedEvent[]): void {
+   * stop ingestion. False when the events are not stored. */
+  #writeQueue(pending: readonly BufferedEvent[]): boolean {
     const spill = this.#spill;
     if (spill === null || this.#optedOut) {
-      return;
+      return false;
     }
     try {
       const { dropped } = spill.sync(pending);
@@ -586,24 +597,25 @@ export class Metricsis {
       if (dropped > 0) {
         this.#throttled("queue-cap", "warn", "stored queue full, the oldest events were left out");
       }
+      return true;
     } catch {
       this.#stats.queueErrors++;
       // The error's text is not used: it names a storage quota, not a cause the caller can act on.
       this.#throttled("queue-error", "warn", "the stored queue could not be written; events are in memory only");
+      return false;
     }
   }
 
   // After a flush that could not deliver everything, what is buffered is queued in
-  // localStorage; after one that could, this tab's share of the queue is removed:
-  // those events are delivered.
+  // localStorage. Once something is stored, every flush brings this tab's share up to
+  // date with what still has no answer, so an answer removes the events it was for and
+  // nothing else (a flush that ends after shutdown() saved the queue included).
   #afterFlush(failed: boolean): void {
     if (this.#spill === null) {
       return;
     }
-    if (failed && this.#buffer.length > 0) {
+    if (this.#spillOnDisk || (failed && this.#buffer.length > 0)) {
       this.#writeQueue(this.#buffer.snapshot());
-    } else if (this.#spillOnDisk) {
-      this.#writeQueue([]);
     }
   }
 
@@ -626,8 +638,7 @@ export class Metricsis {
       if (event.key === OPT_OUT_KEY) {
         this.#optedOut = this.#readOptOut();
         if (this.#optedOut) {
-          this.#buffer.clear();
-          this.#cancelTimer();
+          this.#withdraw();
         }
       }
     };
@@ -652,8 +663,7 @@ export class Metricsis {
     if (!this.#accepting || this.#optedOut) {
       return;
     }
-    const flight = this.#flight;
-    const inFlight = flight === null ? [] : [...flight.current, ...flight.deferred, ...flight.pending.flat()];
+    const inFlight = this.#inFlight();
     const waiting = this.#buffer.snapshot();
     if (inFlight.length + waiting.length === 0) {
       return;
@@ -663,6 +673,11 @@ export class Metricsis {
   }
 
   // ------------------------------------------------------------------ flush
+
+  #inFlight(): BufferedEvent[] {
+    const flight = this.#flight;
+    return flight === null || flight.withdrawn ? [] : [...flight.current, ...flight.deferred, ...flight.pending.flat()];
+  }
 
   async #acquire(deadline: number | null): Promise<(() => void) | null> {
     while (this.#flushing !== null) {
@@ -724,11 +739,14 @@ export class Metricsis {
     }
     const budget = this.#buffer.length;
     let taken = 0;
-    const flight: Flight = { current: [], pending: [], deferred: [] };
+    // A closing client cut this flush short: what is left is shutdown()'s to send or save.
+    let cut = false;
+    const flight: Flight = { current: [], pending: [], deferred: [], withdrawn: false };
     this.#flight = flight;
     this.#stats.flushes++;
     try {
       for (;;) {
+        this.#stopIfOver(flight);
         if (flight.pending.length === 0) {
           if (taken >= budget) {
             break;
@@ -739,6 +757,7 @@ export class Metricsis {
             );
           }
           if (mode.interruptible && this.#closing) {
+            cut = true;
             break;
           }
           // The first send of a page goes alone through the single-event endpoint to
@@ -776,29 +795,39 @@ export class Metricsis {
         leftover.push(...chunk);
       }
       this.#flight = null;
-      this.#requeue(leftover);
+      this.#requeue(leftover, flight);
       result.requeued = leftover.length;
       result.pending = this.#buffer.length;
       this.#afterFlush(true);
       this.#arm();
-      if (mode.explicit) {
+      // Events the visitor withdrew are dropped for good, which is no failure to report.
+      if (mode.explicit && !flight.withdrawn) {
         throw err.error;
       }
       return result;
     }
     this.#flight = null;
-    this.#requeue(flight.deferred);
+    this.#requeue(flight.deferred, flight);
     result.requeued = flight.deferred.length;
     result.pending = this.#buffer.length;
-    this.#afterFlush(flight.deferred.length > 0);
+    if (!cut) {
+      this.#afterFlush(flight.deferred.length > 0);
+    }
     this.#arm();
-    if (flight.deferred.length > 0 && mode.explicit) {
+    if (flight.deferred.length > 0 && mode.explicit && !flight.withdrawn) {
       throw new MetricsisRetryableError({
         code: "QUEUE_FULL",
         message: `${flight.deferred.length} event(s) were not queued by the platform and stay in the buffer.`,
       });
     }
     return result;
+  }
+
+  /** Nothing more is sent once shutdown() has saved the events or the visitor opted out. */
+  #stopIfOver(flight: Flight): void {
+    if (this.#state === "closed" || flight.withdrawn) {
+      throw new Stop(new MetricsisRetryableError({ code: "SDK_CLOSED", message: "The flush was cut short." }));
+    }
   }
 
   /** The clock check: one GET /v1/time, no retries, no API key. The skew
@@ -840,7 +869,7 @@ export class Metricsis {
         );
       }
     } catch {
-      // The check must never stop a flush (a logger that throws, a broken clock).
+      // The check must never stop a flush (a broken clock).
     }
   }
 
@@ -871,8 +900,8 @@ export class Metricsis {
     return error;
   }
 
-  #requeue(events: BufferedEvent[]): void {
-    if (this.#optedOut) {
+  #requeue(events: BufferedEvent[], flight: Flight): void {
+    if (flight.withdrawn) {
       // The visitor withdrew while these were on their way: they are not kept.
       this.#stats.dropped += events.length;
       return;
@@ -902,7 +931,7 @@ export class Metricsis {
     // already in flight when the page is closed is cancelled by the browser unless it is.
     // Only a single event over the limit does not fit.
     const bytes = events.reduce((n, e) => n + e.size + 1, 14);
-    const decision = await this.#postWithRetries(path, body, single, events.length, {
+    const decision = await this.#postWithRetries(path, body, single, events.length, flight, {
       ...mode,
       keepalive: mode.keepalive || bytes <= contract.KEEPALIVE_MAX_BYTES,
     });
@@ -958,13 +987,14 @@ export class Metricsis {
 
   /** Whether a 400 on the first single send is the device clock's fault.
    *
-   * The server either refuses the offset itself (more than 24 hours), or, when the
-   * clock runs ahead, refuses the event's time as too far in the future before it
-   * ever looks at the offset. In that second case the event's time is within bounds
-   * by the device's own clock, which is how it is told apart from an event whose time
-   * is bad on its own. */
+   * The platform corrects a clock of any offset today. An older one either refuses the
+   * offset itself (more than 24 hours), or, when the clock runs ahead, refuses the
+   * event's time as too far in the future before it ever looks at the offset. In that
+   * second case the event's time is within bounds by the device's own clock, which is how
+   * it is told apart from an event whose time is bad on its own. */
   #isClockFault(probe: BufferedEvent, decision: Decision): boolean {
-    if (decision.status !== 400) {
+    // Not a drop: a 400 without a code, which the platform did not write.
+    if (decision.status !== 400 || decision.action !== "drop") {
       return false;
     }
     if (decision.clockRefused) {
@@ -976,12 +1006,13 @@ export class Metricsis {
   /** One request, retried while the answer is retryable. Returns the last decision;
    * an action other than `retry` is final, a `retry` means the attempts (or the
    * deadline) ran out. */
-  async #postWithRetries(path: string, body: string, single: boolean, count: number, mode: Mode): Promise<Decision> {
-    let last = await this.#attempt(path, body, single, count, mode);
+  async #postWithRetries(path: string, body: string, single: boolean, count: number, flight: Flight, mode: Mode): Promise<Decision> {
+    let last = await this.#attempt(path, body, single, count, flight, mode);
     for (let attempt = 0; attempt < contract.MAX_RETRIES; attempt++) {
       if (last.action !== "retry") {
         return last;
       }
+      this.#stopIfOver(flight);
       const delay = this._backoff(attempt);
       if (mode.deadline !== null && this._env.mono() + delay >= mode.deadline) {
         return last;
@@ -996,12 +1027,13 @@ export class Metricsis {
       } else {
         await this._env.sleep(delay);
       }
-      last = await this.#attempt(path, body, single, count, mode);
+      last = await this.#attempt(path, body, single, count, flight, mode);
     }
     return last;
   }
 
-  async #attempt(path: string, body: string, single: boolean, count: number, mode: Mode): Promise<Decision> {
+  async #attempt(path: string, body: string, single: boolean, count: number, flight: Flight, mode: Mode): Promise<Decision> {
+    this.#stopIfOver(flight);
     const headers: Record<string, string> = {
       [contract.KEY_HEADER]: this.#key,
       "Content-Type": "application/json",
@@ -1258,14 +1290,12 @@ export class Metricsis {
     } catch {
       // already logged and recorded by the state machine
     }
-    const leftover = this.#buffer.length;
-    if (leftover > 0) {
-      if (this.#spill !== null && !this.#optedOut) {
-        this.#writeQueue(this.#buffer.snapshot());
-      } else {
-        this.#stats.dropped += leftover;
-        this.#say("warn", `closed with ${leftover} event(s) still undelivered`);
-      }
+    // The events of a flush still waiting for an answer are kept too: if the platform did
+    // take them, the repeat is a duplicate.
+    const leftover = [...this.#inFlight(), ...this.#buffer.snapshot()];
+    if (leftover.length > 0 && !this.#writeQueue(leftover)) {
+      this.#stats.dropped += leftover.length;
+      this.#say("warn", `closed with ${leftover.length} event(s) still undelivered`);
     }
     this.#state = "closed";
   }
@@ -1284,7 +1314,14 @@ export class Metricsis {
   }
 
   #say(level: LogLevel, message: string): void {
-    this.#log[level]("metricsis: " + message);
+    try {
+      const out: unknown = this.#log[level]("metricsis: " + message);
+      if (out instanceof Promise) {
+        out.catch(() => undefined);
+      }
+    } catch {
+      // A caller's logger must not reach track() or stop a flush.
+    }
   }
 }
 

@@ -8,7 +8,7 @@
 // Two ways to learn it, as in the Node SDK. The clock check (GET /v1/time) runs
 // before the first send and every six hours: the skew is the server's time minus the
 // midpoint of the device's own send and receive times, so it works however far off
-// the device is (the single-event answer refuses a clock more than 24 hours off). The
+// the device is (no more than 24 hours is taken from the single-event answer). The
 // first single-event send stays as the fallback for when the check gets no answer, and
 // remeasures every hour. Until a measurement succeeds the device clock is the only
 // reference and `source` says so.

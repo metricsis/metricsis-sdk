@@ -61,16 +61,19 @@ describe("the transport against a real server", () => {
     }
   });
 
-  test("a client that meets a redirect halts", async () => {
+  test("a client that meets a redirect keeps the events, tries again and never follows it", async () => {
     const elsewhere = await new Stub().listen();
     try {
       stub.script = Array(5).fill({ status: 307, headers: { Location: `${elsewhere.url}/v1/events` }, payload: Buffer.alloc(0) });
       const c = client(stub.url);
+      c._env.sleep = async () => undefined;
       c.track("reading", "dev-1");
       const err = await rejection(c.flush());
-      assert.ok(err instanceof MetricsisAuthError);
+      assert.ok(err instanceof MetricsisRetryableError);
       assert.equal(err.code, "HTTP_307");
-      assert.equal(c.state, "halted");
+      assert.equal(c.state, "running");
+      assert.equal(c.stats().buffered, 1);
+      assert.equal(stub.requests.length, 4);
       assert.deepEqual(elsewhere.requests, []);
     } finally {
       await elsewhere.close();
@@ -194,15 +197,17 @@ describe("the settings the SDK hands to fetch", () => {
     assert.equal(calls[0].init.keepalive, true);
   });
 
-  test("a browser's opaque redirect is reported as a redirect, so the client halts", async () => {
+  test("a browser's opaque redirect is reported as a redirect, so the client tries again", async () => {
     fakeFetch({ status: 0, type: "opaqueredirect", headers: new Headers(), arrayBuffer: async () => new ArrayBuffer(0) });
     const reply = await new FetchTransport().post("https://api.example.test/v1/events", {}, "{}", 1000, false);
     assert.equal(reply.status, 302);
     const c = client("https://api.example.test", { transport: new FetchTransport(), allowInsecureHttp: false });
+    c._env.sleep = async () => undefined;
     c.track("reading", "dev-1");
     const err = await rejection(c.flush());
-    assert.ok(err instanceof MetricsisAuthError);
-    assert.equal(c.state, "halted");
+    assert.ok(err instanceof MetricsisRetryableError);
+    assert.equal(err.code, "HTTP_302");
+    assert.equal(c.state, "running");
   });
 
   test("a failed fetch (CORS, offline) is a connection error that names nothing", async () => {

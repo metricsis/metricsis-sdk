@@ -119,6 +119,11 @@ export function encodePayload(payload: unknown): string {
   } catch {
     throw new EventValidationError("payload", "invalid_json", "payload must be valid JSON");
   }
+  // A payload with its own toJSON can come out as anything, undefined included, and
+  // one that is not an object would make the whole batch invalid JSON.
+  if (typeof text !== "string" || !text.startsWith("{")) {
+    throw new EventValidationError("payload", "invalid_type", "payload must be a JSON object");
+  }
   if (NUL_ESCAPE.test(text)) {
     throw new EventValidationError("payload", "nul_character", "payload must not contain a NUL character");
   }
@@ -130,9 +135,8 @@ export function encodePayload(payload: unknown): string {
 
 /** Appends the SDK's sequence number and boot id to an encoded payload.
  *
- * Phase 10 reads them to find lost events (a gap in `_seq`) and restarts (a new
- * `_boot_id`). They go in as the last two keys, so the caller's own structure is
- * untouched. */
+ * They show lost events (a gap in `_seq`) and restarts (a new `_boot_id`). They go
+ * in as the last two keys, so the caller's own structure is untouched. */
 export function stampPayload(raw: string, seq: number, bootId: string): string {
   const suffix = `"_seq":${seq},"_boot_id":"${bootId}"}`;
   if (raw === "{}") {

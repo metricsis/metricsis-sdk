@@ -55,7 +55,7 @@ import stat
 import threading
 from typing import BinaryIO, List, Optional, Tuple
 
-from metricsis.event import BufferedEvent, is_event_id
+from metricsis.event import BufferedEvent, EventValidationError, check_identity, is_event_id
 
 try:
     import fcntl
@@ -76,14 +76,22 @@ DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 # rewrite costs at most as much as what was already written.
 _COMPACT_MIN_BYTES = 1024 * 1024
 _READ_CHUNK = 64 * 1024
+# The times a queued event may carry: any device clock's (one that starts in 1970,
+# with an event time up to a year before it) and at most the year 2200, the bound of
+# the clock check. Outside them is not a time the client wrote, and one far enough
+# outside cannot be formatted at all.
+_MIN_TIME = -2.0 * 366 * 86400
+_MAX_TIME = 7_258_118_400.0
 
 
 # Whoever can write the queue's files can put events into the project (they are
 # replayed with the device's key), and whoever can read them sees every event.
-# So the directory and its files are this user's alone: the directory 0700, the
-# files 0600 whatever the umask, no symbolic link followed, and a file that
-# belongs to another user or that every user may write is refused, not
-# replayed. The SDK for Node does the same with its spill file (node
+# So the files are 0600 whatever the umask, no symbolic link is followed, and a
+# file that belongs to another user or that every user may write is refused, not
+# replayed. A directory the queue creates is 0700. One that was there already is
+# never changed (it may be shared with other programs, or be /tmp): it is refused
+# when another user can write it, since they could swap the files, and used as it
+# is when they can only read it, which shows them the names and nothing else. The SDK for Node does the same with its spill file (node
 # persistence.ts). A group-writable file of this user's is tightened rather
 # than refused: versions before this check created the files with the umask,
 # and 002 is a common one, so refusing them would strand a queue on upgrade.
@@ -98,20 +106,30 @@ def _owner() -> Optional[int]:
 
 
 def _make_private_dir(directory: str) -> None:
-    os.makedirs(directory, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(directory), exist_ok=True)
+    try:
+        os.mkdir(directory, 0o700)
+    except FileExistsError:
+        pass  # checked below, and left as it is
     info = os.stat(directory)
     if not stat.S_ISDIR(info.st_mode):
         raise QueueRefusedError("the queue directory %s is not a directory" % directory)
     owner = _owner()
     if owner is not None and info.st_uid != owner:
         raise QueueRefusedError("the queue directory %s belongs to another user" % directory)
-    if owner is not None and info.st_mode & 0o077:
-        # makedirs leaves an existing directory as it was.
-        os.chmod(directory, 0o700)
+    if owner is not None and info.st_mode & 0o022:
+        # The sticky bit of /tmp is no help: it stops others from removing the
+        # files, not from putting theirs there first.
+        raise QueueRefusedError(
+            "the queue directory %s can be written by other users (mode %04o). Give the queue a "
+            "directory of its own, or take the permission away with chmod go-w"
+            % (directory, stat.S_IMODE(info.st_mode)))
 
 
 def _open_private(path: str, flags: int) -> BinaryIO:
-    """``path`` opened unbuffered in binary mode, created 0600 if it is new."""
+    """``path`` opened unbuffered in binary mode, created 0600 if it is new.
+    Unbuffered, so that bytes a full disk refused are not kept in the file object
+    and written later, in the middle of something else."""
     try:
         fd = os.open(path, flags | _NOFOLLOW | _CLOEXEC, 0o600)
     except OSError as err:
@@ -136,7 +154,26 @@ def _open_private(path: str, flags: int) -> BinaryIO:
         mode = "ab+" if flags & os.O_APPEND else "rb+"
     else:
         mode = "rb"
-    return os.fdopen(fd, mode)
+    return os.fdopen(fd, mode, buffering=0)  # type: ignore[return-value]
+
+
+def _write_all(handle: BinaryIO, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[handle.write(view):]
+
+
+def _read_all(handle: BinaryIO, start: int, size: int) -> bytes:
+    """``size`` bytes from ``start``, or fewer at the end of the file."""
+    handle.seek(start)
+    parts = []
+    while size > 0:
+        block = handle.read(size)
+        if not block:
+            break
+        parts.append(block)
+        size -= len(block)
+    return b"".join(parts)
 
 
 def key_mark(api_key: str) -> str:
@@ -232,8 +269,8 @@ class QueueLockedError(RuntimeError):
 
 
 class QueueRefusedError(RuntimeError):
-    """The queue directory or one of its files is not this user's private
-    file: a link, another user's, or writable by others."""
+    """The queue directory or one of its files is not safe to use: a link,
+    another user's, or writable by others."""
 
 
 def encode_record(event: BufferedEvent) -> bytes:
@@ -250,21 +287,33 @@ def encode_record(event: BufferedEvent) -> bytes:
 
 
 def decode_record(line: bytes) -> Optional[BufferedEvent]:
-    """The event a line holds, or None for a line that is torn or not ours."""
+    """The event a line holds, or None for a line that is torn, damaged or not
+    ours. Never raises: one bad line must not stop the good ones behind it."""
     try:
-        record = json.loads(line)
-    except (ValueError, UnicodeDecodeError):
+        return _decode(line)
+    except (ValueError, OverflowError, OSError, RecursionError, EventValidationError):
         return None
+
+
+def _no_constant(name: str) -> object:
+    raise ValueError("%s is not JSON" % name)
+
+
+def _decode(line: bytes) -> Optional[BufferedEvent]:
+    record = json.loads(line, parse_constant=_no_constant)
     if not isinstance(record, dict):
         return None
     event_id, event_type = record.get("id"), record.get("type")
     device, moment, payload = record.get("device"), record.get("time"), record.get("payload")
     if not (isinstance(event_id, str) and is_event_id(event_id) and isinstance(event_type, str)
-            and event_type.isascii() and isinstance(device, str)
-            and isinstance(moment, (int, float)) and not isinstance(moment, bool)
+            and isinstance(device, str) and isinstance(moment, (int, float)) and not isinstance(moment, bool)
             and isinstance(payload, dict)):
         return None
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    check_identity(event_type, device)
+    if not _MIN_TIME <= moment <= _MAX_TIME:
+        return None
+    # A number too large for a float (1e999) is read as infinity: not JSON either.
+    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
     return BufferedEvent(event_id, event_type, device, float(moment), raw)
 
 
@@ -302,6 +351,10 @@ class DiskQueue:
         # Events never written because their line alone is over the cap.
         self.dropped_oversize = 0
         self.corrupt_skipped = 0
+        # Bytes that compactions took from the front of the file. The offsets of
+        # peek and commit count them, so one taken before a compaction (an append
+        # over the cap can trigger it) never points into the wrong events.
+        self._base = 0
         try:
             self._pos = _read_pos(self._pos_path, self._data)
             self._size = os.fstat(self._data.fileno()).st_size
@@ -401,13 +454,14 @@ class DiskQueue:
                 # Only bad lines before the end: step past them now, so they
                 # are counted once and never read again.
                 self._commit_locked(offset)
-            return events, offset
+            return events, self._base + offset
 
     def commit(self, offset: int) -> None:
-        """Marks everything before ``offset`` (from ``peek``) as delivered."""
+        """Marks everything before ``offset`` (from ``peek``) as delivered. What
+        the byte cap dropped past it meanwhile stays dropped."""
         with self._lock:
             self._check_open()
-            self._commit_locked(offset)
+            self._commit_locked(max(offset - self._base, self._pos))
 
     def close(self) -> None:
         with self._lock:
@@ -415,7 +469,26 @@ class DiskQueue:
                 return
             self._closed = True
             self._data.close()
+            if fcntl is not None:
+                # Said, not left to the close: a child forked a moment ago may
+                # still have the same lock open.
+                try:
+                    fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
             self._lock_file.close()
+
+    def abandon_after_fork(self) -> None:
+        """In a forked child: lets go of the parent's queue without touching it.
+        The descriptors are closed, never unlocked, because the lock is one lock
+        for both processes and unlocking it here would take it from the parent."""
+        self._lock = threading.Lock()
+        self._closed = True
+        for handle in (self._data, self._lock_file):
+            try:
+                handle.close()
+            except OSError:
+                pass
 
     # ---------------------------------------------------------------- inside
 
@@ -471,19 +544,35 @@ class DiskQueue:
 
     def _append_locked(self, chunk: bytes, records: int) -> int:
         """Appends whole lines (``records`` of them) and fsyncs; returns how many
-        old events the byte cap pushed out."""
+        old events the byte cap pushed out. All or nothing: when the write or the
+        fsync fails (a full card), the file is put back as it was and the error
+        raised, so the caller still has the events and the queue still works."""
         torn = self._size > 0 and not self._ends_with_newline()
         if torn:
             # A torn last line from a power cut: end it, so it stays one bad
             # line that reading skips, instead of running into this batch.
             chunk = b"\n" + chunk
-        self._data.seek(0, os.SEEK_END)
-        self._data.write(chunk)
-        self._data.flush()
-        os.fsync(self._data.fileno())
+        try:
+            _write_all(self._data, chunk)  # O_APPEND: always at the end
+            os.fsync(self._data.fileno())
+        except BaseException:
+            self._undo_append_locked()
+            raise
         self._size += len(chunk)
         self._count += records + (1 if torn else 0)
         return self._enforce_cap_locked()
+
+    def _undo_append_locked(self) -> None:
+        try:
+            os.ftruncate(self._data.fileno(), self._size)
+        except OSError:
+            pass
+        actual = os.fstat(self._data.fileno()).st_size
+        if actual != self._size:
+            # The file could not be cut back: go on from what it really holds.
+            # A half line at its end is torn, which the next append ends.
+            self._size = actual
+            self._count = self._count_records()
 
     def _fitting_locked(self, lines: List[bytes]) -> List[bytes]:
         """The lines that fit under the cap on their own; the others are counted
@@ -533,15 +622,14 @@ class DiskQueue:
             raise ValueError("commit offset out of range")
         # The count is the complete lines between the position and the end, so
         # what leaves is the newlines in the range, bad lines included.
-        self._data.seek(self._pos)
-        self._count = max(0, self._count - self._data.read(offset - self._pos).count(b"\n"))
+        passed = _read_all(self._data, self._pos, offset - self._pos)
+        self._count = max(0, self._count - passed.count(b"\n"))
         self._pos = offset
         if self._pos == self._size:
             # Everything delivered: start a fresh, empty file.
             self._replace_locked(b"")
         elif self._pos >= _COMPACT_MIN_BYTES and self._pos * 2 >= self._size:
-            self._data.seek(self._pos)
-            self._replace_locked(self._data.read(self._size - self._pos))
+            self._replace_locked(_read_all(self._data, self._pos, self._size - self._pos))
         else:
             self._write_pos_locked()
 
@@ -551,14 +639,20 @@ class DiskQueue:
         inode, and a crash between the two leaves a position naming the old
         inode, which reads as 0 of the new file: nothing undelivered is lost."""
         temp = self._data_path + ".tmp"
-        with _open_private(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC) as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, self._data_path)
+        # The handle that wrote the new file goes on as the queue's own, so there
+        # is no step after the rename that could fail and leave the old one in use.
+        fresh = _open_private(temp, os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND)
+        try:
+            _write_all(fresh, content)
+            os.fsync(fresh.fileno())
+            os.replace(temp, self._data_path)
+        except BaseException:
+            fresh.close()
+            raise
         self._fsync_dir()
         self._data.close()
-        self._data = _open_private(self._data_path, os.O_RDWR | os.O_CREAT | os.O_APPEND)
+        self._data = fresh
+        self._base += self._pos
         self._size = len(content)
         self._pos = 0
         self._write_pos_locked()
@@ -567,8 +661,7 @@ class DiskQueue:
         inode = os.fstat(self._data.fileno()).st_ino
         temp = self._pos_path + ".tmp"
         with _open_private(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC) as handle:
-            handle.write(b"%d %d\n" % (inode, self._pos))
-            handle.flush()
+            _write_all(handle, b"%d %d\n" % (inode, self._pos))
             os.fsync(handle.fileno())
         os.replace(temp, self._pos_path)
         self._fsync_dir()
@@ -584,7 +677,12 @@ class DiskQueue:
             if self._size - offset <= self._max:
                 break
         self.dropped_overflow += dropped
-        self._commit_locked(offset)
+        try:
+            self._commit_locked(offset)
+        except OSError:
+            # The new events are safe on disk and the position has moved in
+            # memory; the next commit writes it.
+            pass
         return dropped
 
     def _fsync_dir(self) -> None:

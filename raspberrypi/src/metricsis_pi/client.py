@@ -69,7 +69,7 @@ from ._version import __version__
 from .diskqueue import DEFAULT_MAX_BYTES, LEGACY_DATA_NAME, DiskQueue, key_mark
 from .http import HTTPTransport
 from .mqtt import MQTTTransport
-from .outcome import SendOutcome
+from .outcome import SendOutcome, all_retry
 from .topic import TopicError
 from .web import PiHTTP
 
@@ -281,6 +281,12 @@ class DeviceClient:
         self._ulid = UlidFactory()
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()
+        # Guards _taken (the events a flush has out of memory) and _abandoned
+        # (close() stopped waiting for that flush and saved them itself).
+        self._hand_lock = threading.Lock()
+        self._taken: List[BufferedEvent] = []
+        self._abandoned = False
+        self._queue_left_at_fork = False
         self._stats_lock = threading.Lock()
         self._wake = threading.Event()
         self._closing = threading.Event()
@@ -322,7 +328,9 @@ class DeviceClient:
         _LIVE.add(self)
         if self._queued_at_start and self._background:
             with self._lock:
-                self._ensure_thread_locked()
+                started = self._ensure_thread_locked()
+            if not started:
+                self._thread_refused()
 
     # ------------------------------------------------------------------ public
 
@@ -386,14 +394,29 @@ class DeviceClient:
             return None
 
     def flush(self, timeout: Optional[float] = None) -> FlushResult:
-        """Sends everything in memory and on disk now and waits. Raises
-        MetricsisAuthError (key refused), MetricsisPlanLimitError (plan or rate
-        limit) or MetricsisRetryableError (not reachable); nothing is lost by the
-        exception: what was not sent stays queued."""
+        """Sends everything in memory and on disk now and waits, at most
+        ``timeout`` seconds. Raises MetricsisAuthError (key refused),
+        MetricsisPlanLimitError (plan or rate limit) or MetricsisRetryableError
+        (not reachable, or out of time); nothing is lost by the exception: what
+        was not sent stays queued."""
         deadline = None if timeout is None else self._monotonic() + timeout
+        self._warn_after_fork()
         try:
-            with self._flush_lock:
+            if not self._acquire_flush(deadline):
+                raise MetricsisRetryableError(ErrorInfo(
+                    "SDK_FLUSH_BUSY", "Another flush is still running; try again."))
+            try:
+                if self._state == "closed":
+                    return FlushResult(pending=self._pending())
                 result = self._drain(deadline, explicit=True)
+            except Exception:  # noqa: BLE001 - callers handle the SDK's own errors
+                self._count("internal_errors")
+                self._throttled("flush-internal", logging.ERROR,
+                                "metricsis: an internal error stopped a flush; the events are kept")
+                raise MetricsisRetryableError(ErrorInfo(
+                    "SDK_INTERNAL", "An internal error stopped the flush; the events are kept.")) from None
+            finally:
+                self._flush_lock.release()
             self._raise_for_state(result)
             return result
         finally:
@@ -401,10 +424,18 @@ class DeviceClient:
             if not self._background:
                 self._poll_units()
 
+    def _acquire_flush(self, deadline: Optional[float]) -> bool:
+        if deadline is None:
+            return self._flush_lock.acquire()
+        return self._flush_lock.acquire(timeout=max(0.0, deadline - self._monotonic()))
+
     def close(self, timeout: Optional[float] = None) -> None:
         """Stops the background thread, makes one bounded attempt to send, and
         writes what is left to the disk queue (when there is one) so the next
-        start sends it. Safe to call twice."""
+        start sends it. A request still under way when the time is up is not
+        waited for: its events are written to the disk queue too, and the
+        platform drops the ones it already has by their ids. Never raises, and
+        is safe to call twice."""
         if self._state == "closed":
             return
         budget = self._close_timeout if timeout is None else timeout
@@ -418,24 +449,48 @@ class DeviceClient:
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(max(0.0, deadline - self._monotonic()))
-        with self._flush_lock:
+        left = 0
+        if self._acquire_flush(deadline):
             try:
                 if budget > 0 and self._sendable():
-                    self._drain(deadline, explicit=False)
+                    self._drain(deadline, explicit=False, last=True)
             except Exception:  # noqa: BLE001 - closing must always finish
                 self._count("internal_errors")
-            kept = self._spill_all()
-        left = len(self._buffer)
+            finally:
+                kept = self._spill_all()
+                self._flush_lock.release()
+        else:
+            kept, left = self._take_over()
+        left += len(self._buffer)
         if kept:
             self._log.info("metricsis: closed; %d event(s) written to the disk queue for the next start", kept)
         if left:
-            self._log.warning("metricsis: closed with %d event(s) undelivered and no disk queue", left)
-        if self._mqtt is not None:
-            self._mqtt.close()
-        if self._queue is not None:
-            self._queue.close()
+            self._log.warning("metricsis: closed with %d event(s) undelivered and %s", left,
+                              "no disk queue" if self._queue is None else "not written to the disk queue")
+        for part in (self._mqtt, self._queue):
+            try:
+                if part is not None:
+                    part.close()
+            except Exception:  # noqa: BLE001 - closing must always finish
+                self._count("internal_errors")
         self._state = "closed"
         _LIVE.discard(self)
+
+    def _take_over(self) -> Tuple[int, int]:
+        """For close(), when a flush did not give the lock back in time: from
+        here on that flush changes nothing, and what it had taken from memory is
+        written to disk with the rest. Returns (written, not written)."""
+        with self._hand_lock:
+            self._abandoned = True
+            taken, self._taken = self._taken, []
+        kept = 0
+        if taken and self._queue is not None:
+            try:
+                self._spill(taken)
+                kept, taken = len(taken), []
+            except Exception as err:  # noqa: BLE001 - closing must always finish
+                self._storage_failed(err)
+        return kept + self._spill_all(force=True), len(taken)
 
     # ------------------------------------------------------------------ track
 
@@ -444,6 +499,7 @@ class DeviceClient:
         if not self._accepting:
             self._count("dropped_closed")
             return None
+        self._warn_after_fork()
         try:
             check_identity(event_type, device_id)
             if self._mqtt is not None:
@@ -468,12 +524,14 @@ class DeviceClient:
                                                self._time(), self._session_payload())[1]
             event_id, more = self._append_locked(event_type, device_id, moment, raw)  # type: ignore[arg-type]
             dropped += more
-            self._ensure_thread_locked()
+            started = self._ensure_thread_locked()
         self._count("tracked")
         if dropped:
             self._count("dropped_overflow", dropped)
             self._throttled("overflow", logging.WARNING,
                             "metricsis: the memory buffer is full, the oldest events are being dropped")
+        if not started:
+            self._thread_refused()
         if len(self._buffer) >= self._flush_size:
             self._wake.set()
         return event_id
@@ -510,13 +568,27 @@ class DeviceClient:
 
     # ------------------------------------------------------------------ thread
 
-    def _ensure_thread_locked(self) -> None:
+    def _ensure_thread_locked(self) -> bool:
+        """False when the thread is needed and the system would not start one (a
+        limit on threads or memory). It is remembered only once it runs, so the
+        next track() tries again and close() never joins one that did not start."""
         if not self._background or self._closing.is_set():
-            return
+            return True
         if self._thread is not None and self._thread.is_alive():
-            return
-        self._thread = threading.Thread(target=self._run, name="metricsis-pi-flush", daemon=True)
-        self._thread.start()
+            return True
+        thread = threading.Thread(target=self._run, name="metricsis-pi-flush", daemon=True)
+        try:
+            thread.start()
+        except (RuntimeError, MemoryError):
+            return False
+        self._thread = thread
+        return True
+
+    def _thread_refused(self) -> None:
+        self._count("internal_errors")
+        self._throttled("thread-start", logging.ERROR,
+                        "metricsis: the background thread could not be started; events are kept in memory "
+                        "and the next track() tries again")
 
     def _run(self) -> None:
         while not self._closing.is_set():
@@ -533,6 +605,8 @@ class DeviceClient:
                 return
             try:
                 with self._flush_lock:
+                    if self._closing.is_set():
+                        return
                     if self._sendable():
                         self._drain(None, explicit=False)
                     else:
@@ -560,10 +634,11 @@ class DeviceClient:
             return False
         return True
 
-    def _drain(self, deadline: Optional[float], explicit: bool) -> FlushResult:
+    def _drain(self, deadline: Optional[float], explicit: bool, last: bool = False) -> FlushResult:
         """Sends the disk queue (oldest first), then memory, until both are
-        empty, a send fails, the state blocks, or the deadline passes. Holds
-        the flush lock."""
+        empty, a send fails, the state blocks, the client starts closing or the
+        deadline passes, which also cuts a request under way. ``last`` is
+        close()'s own attempt. Holds the flush lock."""
         result = FlushResult()
         # A caller's flush() does not wait out a backoff (it asked for an
         # attempt now), but it does respect a pause the platform asked for.
@@ -575,11 +650,22 @@ class DeviceClient:
             # The wait is over: probe. The refusal stays "surfaced" until
             # something is delivered, so a refused probe is not logged again.
             self._state = "running"
-        self._maybe_check_clock()
-        while deadline is None or self._monotonic() < deadline:
-            from_disk = self._queue is not None and len(self._queue) > 0
+        left = None if deadline is None else (lambda: deadline - self._monotonic())
+        self._maybe_check_clock(left)
+        readable = True
+        while left is None or left() > 0:
+            if self._closing.is_set() and not last:
+                # Checked per batch: a long queue must not hold close().
+                break
+            from_disk = readable and self._queue is not None and len(self._queue) > 0
             if from_disk:
-                events, offset = self._queue.peek(self._max_send, contract.MAX_BATCH_BYTES)  # type: ignore[union-attr]
+                try:
+                    events, offset = self._queue.peek(self._max_send, contract.MAX_BATCH_BYTES)  # type: ignore[union-attr]
+                except (OSError, ValueError) as err:
+                    # A card that cannot be read must not stop the new events.
+                    self._storage_failed(err)
+                    readable = False
+                    continue
                 if not events:
                     if len(self._queue) > 0:  # type: ignore[arg-type]
                         break  # nothing readable yet; never spin
@@ -587,27 +673,77 @@ class DeviceClient:
             else:
                 if len(self._buffer) == 0:
                     break
-                events = self._buffer.take(self._max_send, contract.MAX_BATCH_BYTES)
+                events = self._take(self._max_send)
                 offset = -1
                 if not events:
                     break
-            outcome = self._send(events)
-            self._apply(outcome, events, from_disk, offset, result)
-            if outcome.state != "running" or outcome.retry:
+            try:
+                outcome = self._send(events, left, last)
+                applied = self._apply(outcome, events, from_disk, offset, result)
+            except BaseException:  # a KeyboardInterrupt in the caller's flush() too
+                if not from_disk:
+                    self._put_back(events)
+                raise
+            self._settle()
+            if outcome.state != "running" or outcome.retry or not applied:
                 # Blocked, failed, or the platform asked for some events again
                 # (QUEUE_FULL): they wait for the next cycle, not this loop.
                 break
         result.pending = self._pending()
         return result
 
-    def _send(self, events: List[BufferedEvent]) -> SendOutcome:
+    def _take(self, limit: int, force: bool = False) -> List[BufferedEvent]:
+        """Events out of memory, noted as taken until ``_settle`` or ``_put_back``,
+        so that close() can save them when this flush does not come back in time.
+        After that only close() itself (``force``) takes any."""
+        with self._hand_lock:
+            if self._abandoned:
+                return self._buffer.take(limit, contract.MAX_BATCH_BYTES) if force else []
+            self._taken = self._buffer.take(limit, contract.MAX_BATCH_BYTES)
+            return self._taken
+
+    def _settle(self) -> None:
+        with self._hand_lock:
+            self._taken = []
+
+    def _put_back(self, events: List[BufferedEvent], force: bool = False) -> None:
+        with self._hand_lock:
+            if self._abandoned and not force:
+                return  # close() has saved them
+            self._taken = []
+            dropped = self._buffer.push_front(events)
+        if dropped:
+            self._count("dropped_overflow", dropped)
+
+    def _storage_failed(self, err: BaseException) -> None:
+        """The disk queue could not be read or written: a full or failing card."""
+        if self._abandoned and not isinstance(err, OSError):
+            return  # close() closed the queue under a flush it did not wait for
+        self._count("internal_errors")
+        self._throttled("queue-error", logging.ERROR,
+                        "metricsis: the disk queue could not be read or written (%s); events that are not on "
+                        "disk yet are kept in memory", getattr(err, "strerror", None) or type(err).__name__)
+
+    def _send(self, events: List[BufferedEvent], left: Optional[Callable[[], float]], last: bool) -> SendOutcome:
         offset = self._clock.applied_seconds()
-        if self._mqtt is not None:
-            return self._mqtt.send(events, offset)
-        return self._http.send(events, offset)
+        try:
+            if self._mqtt is not None:
+                return self._mqtt.send(events, offset, left, last)
+            return self._http.send(events, offset, left)
+        except Exception:  # noqa: BLE001 - nothing may take the events with it
+            self._count("internal_errors")
+            self._throttled("send-internal", logging.ERROR,
+                            "metricsis: an internal error stopped a send; the events are kept and retried")
+            return all_retry(len(events), error=ErrorInfo("SDK_INTERNAL", "An internal error stopped the send."))
 
     def _apply(self, outcome: SendOutcome, events: List[BufferedEvent], from_disk: bool, offset: int,
-               result: FlushResult) -> None:
+               result: FlushResult) -> bool:
+        """Books the outcome. False when the disk queue could not follow it."""
+        if self._abandoned:
+            # close() is over and has saved the events; an id the platform
+            # already has is dropped there when the next start sends them.
+            return False
+        applied = True
         delivered, dropped = len(outcome.delivered), len(outcome.dropped)
         self._count("delivered", delivered)
         self._count("duplicates", outcome.duplicates)
@@ -631,20 +767,28 @@ class DeviceClient:
             self._usage_warning(outcome.usage_warning)
         retry = [events[i] for i in outcome.retry]
         if from_disk:
-            if retry and (delivered or dropped):
-                # Some went through: put the rest at the end of the queue and
-                # move past the batch, so delivered events are not sent again.
-                self._queue.append(retry)  # type: ignore[union-attr]
-                self._queue.commit(offset)  # type: ignore[union-attr]
-            elif not retry:
-                self._queue.commit(offset)  # type: ignore[union-attr]
+            try:
+                if retry and (delivered or dropped):
+                    # Some went through: put the rest at the end of the queue and
+                    # move past the batch, so delivered events are not sent again.
+                    self._queue.append(retry)  # type: ignore[union-attr]
+                    self._queue.commit(offset)  # type: ignore[union-attr]
+                elif not retry:
+                    self._queue.commit(offset)  # type: ignore[union-attr]
+            except (OSError, ValueError) as err:
+                # Still on disk: sent again later, and stored once by their ids.
+                self._storage_failed(err)
+                applied = False
         elif retry:
             if self._queue is not None:
-                self._spill(retry)
+                try:
+                    self._spill(retry)
+                except (OSError, ValueError) as err:
+                    self._storage_failed(err)
+                    self._put_back(retry)
+                    applied = False
             else:
-                dropped_back = self._buffer.push_front(retry)
-                if dropped_back:
-                    self._count("dropped_overflow", dropped_back)
+                self._put_back(retry)
         if outcome.state != "running":
             self._block(outcome)
         elif retry and not delivered and not dropped:
@@ -653,6 +797,7 @@ class DeviceClient:
             self._failures = 0
             self._resume_at = 0.0
             self._set_state("running", None)
+        return applied
 
     def _failed(self, error: Optional[ErrorInfo]) -> None:
         self._failures += 1
@@ -678,6 +823,8 @@ class DeviceClient:
         self._set_state(outcome.state, error)
 
     def _set_state(self, state: str, error: Optional[ErrorInfo]) -> None:
+        if self._state == "closed":
+            return
         self._state = state
         if error is None:
             if state == "running":
@@ -692,13 +839,16 @@ class DeviceClient:
             self._log.log(level, "metricsis: %s: %s (%s, request_id=%s)", state, error.code,
                           error.message, error.request_id)
 
-    def _maybe_check_clock(self) -> None:
+    def _maybe_check_clock(self, left: Optional[Callable[[], float]] = None) -> None:
         if not self._clock_check or self._closing.is_set() or self._pending() == 0:
             return
         if not self._clock.check_due(self._monotonic()):
             return
+        timeout = None if left is None else left()
+        if timeout is not None and timeout <= 0:
+            return
         try:
-            skew_ms, _error = self._http.server_skew_ms(self._time)
+            skew_ms, _error = self._http.server_skew_ms(self._time, timeout)
         except Exception:  # noqa: BLE001 - a custom poster may raise anything
             skew_ms = None
         if skew_ms is None:
@@ -735,15 +885,23 @@ class DeviceClient:
             self._throttled("queue-full", logging.WARNING,
                             "metricsis: the disk queue reached its size limit; the oldest events were dropped")
 
-    def _spill_all(self) -> int:
+    def _spill_all(self, force: bool = False) -> int:
+        """Writes memory to the disk queue; returns how many events. A write that
+        fails leaves the rest in memory."""
         if self._queue is None:
             return 0
         total = 0
         while len(self._buffer):
-            batch = self._buffer.take(contract.MAX_BATCH_EVENTS, contract.MAX_BATCH_BYTES)
+            batch = self._take(contract.MAX_BATCH_EVENTS, force)
             if not batch:
                 break
-            self._spill(batch)
+            try:
+                self._spill(batch)
+            except Exception as err:  # noqa: BLE001 - the events matter more than the reason
+                self._storage_failed(err)
+                self._put_back(batch, force)
+                break
+            self._settle()
             total += len(batch)
         return total
 
@@ -790,6 +948,46 @@ class DeviceClient:
         self._throttle[key] = now
         self._log.log(level, message, *args)
 
+    def _warn_after_fork(self) -> None:
+        if self._queue_left_at_fork:
+            self._queue_left_at_fork = False
+            self._log.warning("metricsis: this process was forked from the one that owns the disk queue, so its "
+                              "own events are kept in memory only. Create a client with its own queue_dir here "
+                              "to keep them on disk")
+
+    def _after_fork_in_child(self) -> None:
+        """A forked child owns no thread and may inherit locks held by threads
+        that do not exist there. It starts clean, as in the Python SDK: new
+        locks, a new boot id and id factory, an empty buffer (the parent still
+        holds and sends its own events). The disk queue and the MQTT connection
+        are the parent's: the child leaves the first alone, keeping its events
+        in memory, and opens a connection of its own."""
+        self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
+        self._hand_lock = threading.Lock()
+        self._taken = []
+        self._abandoned = False
+        self._buffer.reset_lock()
+        self._buffer.clear()
+        self._ulid = UlidFactory()
+        self._clock.reset_lock()
+        self._wake = threading.Event()
+        self._closing = threading.Event()
+        self._thread = None
+        if self._units is not None:
+            self._units.reset_after_fork()
+        if self._mqtt is not None:
+            self._mqtt.reset_after_fork()
+        if self._queue is not None:
+            self._queue.abandon_after_fork()
+            self._queue = None
+            self._queue_left_at_fork = True  # said once, if the child uses the client
+        self._queued_at_start = 0
+        self._seq = 0
+        self._boot_id = secrets.token_hex(16)
+        self._session_pending = self._session_enabled
+
 
 def _close_all() -> None:
     for client in list(_LIVE):
@@ -799,4 +997,11 @@ def _close_all() -> None:
             pass
 
 
+def _after_fork_in_child() -> None:
+    for client in list(_LIVE):
+        client._after_fork_in_child()
+
+
 atexit.register(_close_all)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork_in_child)

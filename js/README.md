@@ -63,7 +63,8 @@ reports as a refused send. A key with no list works only from the platform's own
   `MetricsisPlanLimitError` or `MetricsisRetryableError` when it cannot, after putting the
   events back in the buffer. If you do not await it, add `.catch(() => {})`.
 - `await shutdown()` stops the timer and makes a last, bounded attempt (5 seconds). It never
-  rejects.
+  rejects. Events that have no answer by then, the batch being sent included, go to the stored
+  queue; without one they are counted in `stats().dropped` and a warning is logged.
 - The API key identifies the project. There is no project option anywhere.
 
 ## When the page is hidden or closed
@@ -111,8 +112,9 @@ metricsis.optedOut; // true or false
 
 `optOut()` makes `track()` return `null`, empties the buffer, removes the stored queue and
 writes the choice to `localStorage` (`metricsis:opt-out`), so it survives a reload and reaches
-the other open tabs of your site at once. Events that were already on their way to the
-platform cannot be recalled. If storage is unavailable the choice lasts until the page is
+the other open tabs of your site at once. Nothing is sent after it: a batch waiting for a retry
+is dropped and a request on its way is aborted, though the platform may already have received
+it. If storage is unavailable the choice lasts until the page is
 closed, and the SDK logs that.
 
 ## Options
@@ -133,7 +135,7 @@ closed, and the SDK logs that.
 | `allowInsecureHttp` | `false` | Allow `http://` (local development; the key then travels unencrypted) |
 
 The endpoint must be `https://`. Unknown options are refused, so a misspelled setting cannot
-be ignored silently. A callback that throws is ignored.
+be ignored silently. A callback or logger that throws is ignored.
 
 ## Delivery
 
@@ -143,8 +145,9 @@ An event replayed after more than 24 hours, for example from a queue that sat in
 `localStorage` for a day, can be stored a second time. Treat delivery as at-least-once outside
 that window.
 
-Retries (1, 2 and 4 seconds, each with jitter) happen only for network failures, 408, 5xx and
-429 (which waits for `Retry-After` instead). A 202 can still carry rejected events: the SDK
+Retries (1, 2 and 4 seconds, each with jitter) happen only for network failures, 408, 5xx,
+429 (which waits for `Retry-After` instead) and answers that did not come from the platform
+(below). A 202 can still carry rejected events: the SDK
 reads the per-event result, drops the ones the platform refused for good and puts back only the
 ones it said to retry.
 
@@ -157,7 +160,13 @@ ones it said to retry.
 | 413 | Splits the batch; a single event that is too large is dropped | `running` |
 | 429 | Waits `Retry-After`, drops nothing | `paused_rate` |
 | 5xx, network down | Keeps the events, retries with backoff and jitter | `running` |
-| a redirect | Treated as a wrong endpoint: stops, never follows it | `halted` |
+| 3xx or 4xx without an error code | Keeps the events, retries; a redirect is never followed | `running` |
+
+Every refusal from the platform carries an `error.code`. A redirect or a 4xx without one was
+written by something in between (a proxy, a firewall, a Wi-Fi login page), so it decides nothing
+about your events or your key, and the events are sent again later. The exceptions are 402, 408,
+413 and 429, which mean the same without a code. If `lastError.code` stays at a value such as
+`HTTP_404` or `HTTP_302`, check `endpoint` and what sits between the page and the platform.
 
 `client.state` and `client.lastError` (`code`, `message`, `status`, `requestId`) expose the same
 to your code. `client.stats()` returns counters and the clock source.
@@ -173,7 +182,7 @@ MQTT is a separate transport (not in this SDK) and is not part of the free plan.
 ## Structure is kept
 
 Payloads are sent exactly as given (nested objects stay nested). A payload must be a plain
-object; NaN, Infinity, Map, Set and BigInt values are refused rather than turned into something
+object (and still be one after its own `toJSON`, if it has one); NaN, Infinity, Map, Set and BigInt values are refused rather than turned into something
 else, and the keys `_seq` and `_boot_id` belong to the SDK. The SDK adds `_seq` (a per-client
 counter) and `_boot_id` (random per page load) to each payload, and one `sdk_session_start`
 event per client carrying the SDK name and version. It carries no user agent, address or URL:
@@ -205,8 +214,8 @@ The fallback is the first single-event send. The platform corrects a single even
 request carries `X-Client-Time`, but not a batch's, so when the check got no answer (an old
 platform without the endpoint, a 404 or 429, a network or CORS error, an unreadable answer) the
 SDK sends its first event on its own (unless the page is already closing), learns the offset from
-the answer and applies it to every later event time (re-measured at most once an hour). That
-answer is refused when the clock is more than 24 hours off, which is why the check comes first.
+the answer and applies it to every later event time (re-measured at most once an hour). An
+offset of more than 24 hours is not taken from that answer, which is why the check comes first.
 After a good check no single-event probe is sent. After a failed check the next one is tried five
 minutes later.
 

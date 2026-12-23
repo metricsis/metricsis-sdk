@@ -44,6 +44,7 @@ from typing import Callable, List, Optional
 
 from metricsis import ErrorInfo, MetricsisConfigError
 from metricsis.event import BufferedEvent
+from metricsis.transport import tls_context
 
 from ._secret import _Secret
 from .outcome import SendOutcome, all_retry
@@ -79,6 +80,11 @@ DEFAULT_MAX_PACKET_SIZE = 1024 * 1024
 _MQTT_MAX_PACKET = 268435455 + 5
 
 _LOG = logging.getLogger("metricsis")
+
+# The parent's paho clients, in a forked child. Kept so that they are never
+# finalised there: paho's __del__ takes a lock that a thread of the parent may
+# have held at the fork.
+_PARENTS: List[object] = []
 
 
 class MQTTTransport:
@@ -122,6 +128,13 @@ class MQTTTransport:
             if ca_certs is not None:
                 raise MetricsisConfigError(
                     "pass ca_certs or ssl_context, not both: load the CA into the context")
+        elif tls:
+            # Read here, not at the first connect: a CA file that is missing or
+            # holds no certificate is a wrong setting, to be told at the start.
+            try:
+                ssl_context = tls_context(ca_certs)
+            except ValueError as err:
+                raise MetricsisConfigError(str(err).replace("ca_bundle", "ca_certs")) from None
         if port is None:
             port = DEFAULT_TLS_PORT if tls else DEFAULT_PLAIN_PORT
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
@@ -139,7 +152,6 @@ class MQTTTransport:
         self.broker = broker
         self.port = port
         self.tls = bool(tls)
-        self._ca_certs = ca_certs
         self._ssl_context = ssl_context
         self._keepalive = int(keepalive)
         self._connect_timeout = float(connect_timeout)
@@ -150,6 +162,7 @@ class MQTTTransport:
         self._password: Optional[_Secret] = None
         self._log = _LOG
         self._client: Optional["paho.Client"] = None
+        self._closed = False
         self._lock = threading.Lock()
         self._connected = threading.Event()
         self._answered = threading.Event()
@@ -177,23 +190,27 @@ class MQTTTransport:
         """Takes the client's key (the MQTT password) and logger."""
         self._password = api_key
         self._log = logger
+        self._closed = False
 
     def check_device(self, device_id: str) -> None:
         """Raises TopicError when an event's device id cannot be a topic segment."""
         check_device_id(device_id)
 
-    def send(self, events: List[BufferedEvent], offset_seconds: float) -> SendOutcome:
+    def send(self, events: List[BufferedEvent], offset_seconds: float,
+             left: Optional[Callable[[], float]] = None, last: bool = False) -> SendOutcome:
         """Publishes the events and waits for each PUBACK. An event whose PUBACK
         did not come is kept for the next attempt; the broker may still have it,
         so it can arrive twice (at-least-once). The resend carries the same
-        event id, so the platform stores it once within its dedup window."""
+        event id, so the platform stores it once within its dedup window.
+        ``left`` gives the seconds the caller still has, and bounds the connect
+        and the wait; ``last`` says that the connection closes after this."""
         count = len(events)
         if self._refused_code is not None:
             return self._refused(count)
         # Read before the attempt: a wait for the reconnect delay is not "the
         # broker could not be reached" when the last connections were refused.
         waiting = not self._connected.is_set() and self._monotonic() < self._next_connect
-        if not self._ensure_connected():
+        if not self._ensure_connected(left, last):
             if self._refused_code is not None:
                 return self._refused(count)
             if waiting and self._silent_drops >= _TOPIC_REFUSED_AFTER:
@@ -209,6 +226,13 @@ class MQTTTransport:
         outcome = SendOutcome()
         infos = []
         for index, event in enumerate(events):
+            try:
+                check_device_id(event.device_id)
+            except TopicError as err:
+                # Queued by a client that sent over HTTPS, where such an id is
+                # allowed. It can never be a topic, so it must not hold the rest.
+                outcome.dropped.append((index, "SDK_MQTT_DEVICE_ID", err.message))
+                continue
             topic = build_topic(self.tenant_id, self.project_id, event.device_id)
             message = wire_message(event.event_id, event.event_type, event.time + offset_seconds,
                                    event.payload_json)
@@ -227,7 +251,7 @@ class MQTTTransport:
             infos.append((index, client.publish(topic, message, qos=1)))
         if not infos:
             return outcome
-        deadline = self._monotonic() + self._publish_timeout
+        deadline = self._monotonic() + _within(self._publish_timeout, left)
         for index, info in infos:
             (outcome.delivered if self._wait_published(info, deadline) else outcome.retry).append(index)
         if outcome.delivered:
@@ -265,7 +289,31 @@ class MQTTTransport:
             return False
 
     def close(self) -> None:
+        self._closed = True
         self._drop_connection(graceful=True)
+
+    def reset_after_fork(self) -> None:
+        """In a forked child: a connection of its own, made at the first send.
+        The parent's socket is shared by both processes, so nothing may be sent
+        on it here, a DISCONNECT included; closing this process's descriptor
+        does not end the parent's connection. The client id gets a new suffix,
+        because the broker closes the older of two connections with one id."""
+        parents, self._client = self._client, None
+        if parents is not None:
+            _PARENTS.append(parents)
+            try:
+                sock = parents.socket()
+                if sock is not None:
+                    sock.close()
+            except Exception:  # noqa: BLE001 - a child must start whatever paho's state
+                pass
+        self.client_id = "%s-%s" % (self.client_id[:200], secrets.token_hex(4))
+        self._lock = threading.Lock()
+        self._connected = threading.Event()
+        self._answered = threading.Event()
+        self._next_connect = 0.0
+        self._delay = 0.0
+        self._silent_drops = 0
 
     # ---------------------------------------------------------------- inside
 
@@ -304,14 +352,16 @@ class MQTTTransport:
             "The MQTT broker refused the API key (CONNACK %d). It is unknown, revoked or "
             "expired; replace it in the device's configuration." % (self._refused_code or 0)))
 
-    def _ensure_connected(self) -> bool:
+    def _ensure_connected(self, left: Optional[Callable[[], float]] = None, last: bool = False) -> bool:
         if self._connected.is_set():
             return True
+        if self._closed:
+            return False
         now = self._monotonic()
         if now < self._next_connect:
             return False
         self._drop_connection()
-        ok = self._connect()
+        ok = self._connect(left, last)
         if ok:
             # The delay is not reset here: a refused topic is accepted at
             # CONNACK and closed at the first publish (see send).
@@ -325,7 +375,7 @@ class MQTTTransport:
         self._silent_drops = 0
         return False
 
-    def _connect(self) -> bool:
+    def _connect(self, left: Optional[Callable[[], float]] = None, last: bool = False) -> bool:
         if paho is None or self._password is None:
             return False
         client = paho.Client(CallbackAPIVersion.VERSION2, client_id=self.client_id,
@@ -334,17 +384,24 @@ class MQTTTransport:
         client.enable_logger(logging.getLogger("metricsis.paho"))
         client.max_inflight_messages_set(100)
         if self.tls:
-            context = self._ssl_context
-            if context is None:
-                context = ssl.create_default_context(cafile=self._ca_certs)
-                context.minimum_version = ssl.TLSVersion.TLSv1_2
-            client.tls_set_context(context)
+            client.tls_set_context(self._ssl_context)
         client.on_connect = self._on_connect
         client.on_disconnect = self._on_disconnect
         self._answered.clear()
         self._connected.clear()
+        wait = _within(self._connect_timeout, left)
+        if wait <= 0:
+            return False
+        client.connect_timeout = wait
+        keepalive = self._keepalive
+        if last:
+            # Older paho versions give the TLS handshake the keepalive as its
+            # timeout, newer ones the connect timeout set above. This
+            # connection lives for one send, so a short keepalive costs nothing
+            # and a broker that stalls the handshake cannot hold close().
+            keepalive = max(1, min(keepalive, math.ceil(wait)))
         try:
-            client.connect(self.broker, self.port, keepalive=self._keepalive)
+            client.connect(self.broker, self.port, keepalive=keepalive)
         except (OSError, ssl.SSLError, ValueError) as err:
             # The reason, not only the type: "SSLCertVerificationError" alone
             # does not say whether the CA, the host name or the strict checks
@@ -355,7 +412,10 @@ class MQTTTransport:
         client.loop_start()
         with self._lock:
             self._client = client
-        self._answered.wait(self._connect_timeout)
+        if self._closed:  # close() did not wait for this connect
+            self._drop_connection()
+            return False
+        self._answered.wait(_within(self._connect_timeout, left))
         if self._connected.is_set():
             self._log.info("metricsis: MQTT connected to %s:%d as %s", self.broker, self.port, self.device_id)
             return True
@@ -400,6 +460,11 @@ class MQTTTransport:
             client.disconnect()
         except (OSError, RuntimeError, ValueError):
             pass
+
+
+def _within(seconds: float, left: Optional[Callable[[], float]]) -> float:
+    """``seconds``, or what the caller still has when that is less."""
+    return seconds if left is None else max(0.0, min(seconds, left()))
 
 
 def publish_packet_size(topic: str, message: bytes) -> int:

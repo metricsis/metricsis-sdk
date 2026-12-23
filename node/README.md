@@ -34,7 +34,10 @@ The guide is at https://metricsis.com/docs/sdk-node/.
   putting the events back in the buffer, so a batch job can fail loudly while a service
   logs and carries on.
 - `await shutdown()` stops the timer and makes one last bounded attempt (5 seconds by
-  default). The same drain runs when the event loop empties (`beforeExit`), so a script
+  default). Events that have no answer by then, the batch being sent included, go to the
+  spill file; without one they are counted in `stats().droppedOnClose` and a warning is
+  logged. A batch the platform did receive is answered as a duplicate when it is sent again.
+  The same drain runs when the event loop empties (`beforeExit`), so a script
   that simply ends still delivers. `process.exit()` skips `beforeExit`: call
   `await shutdown()` first.
 - The API key identifies the project. There is no project option anywhere.
@@ -49,8 +52,9 @@ or an error text, and never follows a redirect with it.
 
 The key must look like `mts_k_` followed by 32 lowercase hex characters, and the endpoint
 must be `https://`. Plain `http://` is refused unless you pass `allowInsecureHttp: true`,
-which logs a warning every time a client is built. Certificates are always verified and
-TLS 1.2 is the lowest version used. Unknown options are refused, so a misspelled setting
+which logs a warning every time a client is built. Certificates are always verified, even
+with `NODE_TLS_REJECT_UNAUTHORIZED=0`, and TLS 1.2 is the lowest version used. For a private
+certificate authority, set `NODE_EXTRA_CA_CERTS`. Unknown options are refused, so a misspelled setting
 cannot be ignored silently.
 
 ## Options
@@ -83,8 +87,8 @@ once. An event replayed after more than 24 hours, for example from a spill file 
 for a day, can be stored a second time. Treat delivery as at-least-once outside that
 window.
 
-Retries happen only for network failures, 408, 5xx and 429 (which waits for `Retry-After`
-instead). A 202 can still carry rejected events: the SDK reads the per-event result, drops
+Retries happen only for network failures, 408, 5xx, 429 (which waits for `Retry-After`
+instead) and answers that did not come from the platform (below). A 202 can still carry rejected events: the SDK reads the per-event result, drops
 the ones the platform refused for good and puts back only the ones it said to retry.
 
 | Answer | What the SDK does | `state` |
@@ -96,6 +100,13 @@ the ones the platform refused for good and puts back only the ones it said to re
 | 413 | Splits the batch; a single event that is too large is dropped | `running` |
 | 429 | Waits `Retry-After`, drops nothing | `paused_rate` |
 | 5xx, network down | Keeps the events, retries with backoff and jitter | `running` |
+| 3xx or 4xx without an error code | Keeps the events, retries; a redirect is never followed | `running` |
+
+Every refusal from the platform carries an `error.code`. A redirect or a 4xx without one was
+written by something in between (a proxy, a firewall, a Wi-Fi login page), so it decides
+nothing about your events or your key, and the events are sent again later. The exceptions are
+402, 408, 413 and 429, which mean the same without a code. If `lastError.code` stays at a value
+such as `HTTP_404` or `HTTP_301`, check `endpoint` and what sits between you and the platform.
 
 `client.state` and `client.lastError` (`code`, `message`, `status`, `requestId`) expose the
 same to your code, and `client.stats()` returns counters (tracked, delivered, duplicates,
@@ -114,7 +125,7 @@ metricsis.on("stateChange", ({ from, to, error }) => {});
 `error` is emitted once per state and code when the key is refused, the plan or the
 account paused ingestion, or the device clock was refused. An `error` event with no
 listener never throws (Node's usual rule would crash the process); the SDK logs it
-instead. A listener or hook that throws is ignored.
+instead. A listener, hook or logger that throws is ignored.
 
 ## Offline: the spill file
 
@@ -160,7 +171,7 @@ limit. MQTT is a separate transport (not in this SDK) and is not part of the fre
 ## Structure is kept
 
 Payloads are sent exactly as given (nested objects stay nested). A payload must be a plain
-object; NaN, Infinity, Map, Set and BigInt values are refused rather than turned into
+object (and still be one after its own `toJSON`, if it has one); NaN, Infinity, Map, Set and BigInt values are refused rather than turned into
 something else, and the keys `_seq` and `_boot_id` belong to the SDK. The SDK adds `_seq`
 (a per-client counter) and `_boot_id` (random per client) to each payload, and one
 `sdk_session_start` event per client carrying the SDK name and version and the Node.js
@@ -188,8 +199,8 @@ The fallback is the first single-event send. The platform corrects a single even
 when the request carries `X-Client-Time`, but not a batch's, so when the check got no answer
 (an old platform without the endpoint, a 404 or 429, a network error, an unreadable answer)
 the SDK sends its first event on its own, learns the offset from the answer and applies it to
-every later event time (re-measured at most once an hour). That answer is refused when the
-clock is more than 24 hours off, which is why the check comes first. After a good check no
+every later event time (re-measured at most once an hour). An offset of more than 24 hours is
+not taken from that answer, which is why the check comes first. After a good check no
 single-event probe is sent. After a failed check the next one is tried five minutes later.
 
 Nothing is blocked: the check is made once, never retried inside a flush, never pauses or

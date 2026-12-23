@@ -51,6 +51,6 @@ RESERVED_PAYLOAD_KEYS = ("_seq", "_boot_id")
 SESSION_EVENT_TYPE = "sdk_session_start"
 
 # Not in the shared contract: how long a client-time refusal waits before the
-# next probe. The platform refuses a clock more than 24 hours off; waiting
+# next probe. An older platform refuses a clock more than 24 hours off; waiting
 # avoids one request per event while the operator fixes the clock.
 CLOCK_RETRY_SECONDS = 60.0

@@ -75,8 +75,8 @@ offline for a day, can be stored a second time. Treat delivery as at-least-once 
 that window.
 
 Retries (3 attempts, 1, 2 and 4 seconds, each drawn uniformly between half and one and a
-half times that) happen only for network failures, 408, 5xx and 429 (which waits for
-`Retry-After` instead). A 202 can still carry rejected events: the SDK reads the
+half times that) happen only for network failures, 408, 5xx, 429 (which waits for
+`Retry-After` instead) and answers that did not come from the platform (below). A 202 can still carry rejected events: the SDK reads the
 per-event result, drops the ones the platform refused for good and puts back only the ones
 it said to retry.
 
@@ -89,16 +89,36 @@ it said to retry.
 | 413 | Splits the batch; a single event that is too large is dropped | `running` |
 | 429 | Waits `Retry-After`, drops nothing | `paused_rate` |
 | 5xx, network down | Keeps the events, retries with backoff and jitter | `running` |
+| 3xx or 4xx without an error code | Keeps the events, retries; a redirect is never followed | `running` |
+
+Every refusal from the platform carries an `error.code`. A redirect or a 4xx without one was
+written by something in between (a proxy, a firewall, a Wi-Fi login page), so it decides
+nothing about your events or your key, and the events are sent again later. The exceptions are
+402, 408, 413 and 429, which mean the same without a code. If `client.last_error.code` stays
+at a value such as `HTTP_404` or `HTTP_302`, check `endpoint` and what sits between this
+machine and the platform.
 
 A request waits `request_timeout` (10 seconds by default) plus the time its body takes at
 8 KiB/s, at most 10 minutes more. A small batch adds well under a second; a backlog batch of
 several MB on a slow line gets the time to arrive, so the platform answers it instead of the
-SDK cutting it and sending it again from the start. `flush(timeout=)` and `close()` still
-bound the whole call.
+SDK cutting it and sending it again from the start. The time covers the whole request
+(connecting, sending and reading the answer), so a server that answers a byte at a time cannot
+hold it open. `flush(timeout=)` and `close()` still bound the whole call. Only the host name
+lookup is outside these limits: the operating system has its own for that.
 
 `client.state` and `client.last_error` (code, message, status and `request_id`) expose the
 same information to your code. `client.stats()` returns counters (tracked, delivered,
 duplicates, rejected, dropped on overflow, retries, buffered) and the clock source.
+
+## Processes that fork
+
+A client can be used on both sides of `os.fork()` (a pre-forking web server, for example). The
+child starts clean: an empty buffer, its own event ids, its own `_boot_id` and its own
+background thread. Events tracked before the fork stay with the parent, which sends them.
+
+If the system refuses to start the background thread (a limit on threads), `track()` still
+buffers the event and returns its id, the SDK logs an error, and the next `track()` tries again.
+`flush()` and `close()` work without the thread.
 
 ## Free plan
 
@@ -156,8 +176,8 @@ or anything the server sent.
 limit, no network, an answer the SDK cannot read, a round trip over 30 seconds), the SDK says
 nothing, asks again after 5 minutes, and meanwhile uses the older method: it sends its first
 event on its own with `X-Client-Time`, learns the offset from the answer and re-measures at
-most once an hour. The platform refuses that single event when the clock is more than 24
-hours off, which is why the check comes first. A custom transport without a `get` method
+most once an hour. An offset of more than 24 hours is not taken from that answer, which is why
+the check comes first. A custom transport without a `get` method
 skips the check and always uses the fallback.
 
 The check never raises, is never retried inside a flush, and never pauses, halts or delays

@@ -146,6 +146,52 @@ class Fork(unittest.TestCase):
         client.close()
         self.assertEqual(sum(1 for e in transport.events_sent() if e["device_id"] == "parent-before"), 1)
 
+    def in_child(self, work):
+        """Forks, runs work() in a thread of the child and returns what it wrote,
+        or "deadlock" when it did not finish in 5 seconds."""
+        read_end, write_end = os.pipe()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # forking with threads, on purpose
+            pid = os.fork()
+        if pid == 0:
+            try:
+                out = ["deadlock"]
+
+                def run():
+                    try:
+                        out[0] = work()
+                    except BaseException as err:  # noqa: B036 - reported to the parent
+                        out[0] = repr(err)
+
+                runner = threading.Thread(target=run, daemon=True)
+                runner.start()
+                runner.join(5)
+                os.write(write_end, str(out[0]).encode())
+            finally:
+                os._exit(0)
+        os.close(write_end)
+        with os.fdopen(read_end, "rb") as reader:
+            answer = reader.read().decode()
+        os.waitpid(pid, 0)
+        return answer
+
+    def test_a_child_has_its_own_id_factory_and_clock_lock(self):
+        from support import ScriptedTransport
+        from metricsis import MetricsisClient
+
+        client = MetricsisClient(KEY, "https://api.example.test", transport=ScriptedTransport(),
+                                 background=False, session_start_event=False)
+        self.addCleanup(client.close)
+        client.track("reading", "dev-1")
+        # Far ahead, so both processes count up from the last id instead of drawing a new one.
+        client._ulid._last_ms = int(time.time() * 1000) + 3_600_000
+        with client._ulid._lock, client._clock._lock:  # held by a thread that the child does not have
+            theirs = self.in_child(lambda: "%s %s" % (client.track("reading", "child"),
+                                                      client.stats()["clock_source"]))
+        ours = client.track("reading", "dev-1")
+        self.assertRegex(theirs, r"^[0-9A-Z]{26} device$")
+        self.assertNotEqual(theirs.split()[0], ours, "two events with one id: the platform would keep one")
+
 
 class Packaging(unittest.TestCase):
     def sources(self):

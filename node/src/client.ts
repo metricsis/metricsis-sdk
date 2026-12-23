@@ -255,6 +255,35 @@ const SILENT_LOGGER: Logger = {
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
+/** The caller's logger, made safe to call anywhere: what it throws, or rejects with,
+ * must not reach track() or stop a flush. */
+function safeLogger(logger: Logger): Logger {
+  const call = (level: LogLevel, message: string): void => {
+    try {
+      const out: unknown = logger[level](message);
+      if (out instanceof Promise) {
+        out.catch(() => undefined);
+      }
+    } catch {
+      // There is nowhere left to report it.
+    }
+  };
+  return {
+    debug: (message) => call("debug", message),
+    info: (message) => call("info", message),
+    warn: (message) => call("warn", message),
+    error: (message) => call("error", message),
+  };
+}
+
+/** The events a flush has taken out of the buffer and not yet decided. A shutdown that
+ * runs out of time must keep these too, or the batch on the wire would be lost. */
+interface Flight {
+  current: BufferedEvent[];
+  pending: BufferedEvent[][];
+  deferred: BufferedEvent[];
+}
+
 const LIVE = new Set<WeakRef<Metricsis>>();
 let exitHooked = false;
 
@@ -347,6 +376,9 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
   #lastWarning: { text: string; at: number } | null = null;
   #spillOnDisk = false;
   #flushing: Promise<void> | null = null;
+  #flight: Flight | null = null;
+  // The last write or removal of the spill file; the next one waits for it.
+  #storing: Promise<boolean> = Promise.resolve(true);
   #loop: Promise<void> | null = null;
   #wakePending = false;
   #wakeNow: (() => void) | null = null;
@@ -417,7 +449,7 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
     }
     this.#onRejected = hook as MetricsisOptions["onEventRejected"];
     const logger = o["logger"];
-    this.#log = logger === null ? SILENT_LOGGER : ((logger as Logger | undefined) ?? CONSOLE_LOGGER);
+    this.#log = logger === null ? SILENT_LOGGER : safeLogger((logger as Logger | undefined) ?? CONSOLE_LOGGER);
     if (base.startsWith("http://")) {
       this.#warn(
         "metricsis: the endpoint uses plain http, so the API key and every event travel unencrypted (allowInsecureHttp was set)",
@@ -676,24 +708,42 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
   // the spill file; after one that could, the file is removed: its events are
   // delivered. Never throws: a queue that cannot be written must not stop ingestion.
   async #afterFlush(failed: boolean): Promise<void> {
+    // Once the client is closed the file holds what shutdown() saved, and a client
+    // started since may own it: a flush that ends late leaves it alone. At worst an
+    // event answered meanwhile is sent again and comes back as a duplicate.
+    if (this.#state !== "closed") {
+      await this.#store(failed ? this.#buffer.snapshot() : []);
+    }
+  }
+
+  /** Makes the spill file hold `events`, or removes it when there are none. One call at
+   * a time, in order, so a removal never overtakes a later save. False when the events
+   * are not in the file. */
+  #store(events: readonly BufferedEvent[]): Promise<boolean> {
+    this.#storing = this.#storing.then(() => this.#writeSpill(events));
+    return this.#storing;
+  }
+
+  async #writeSpill(events: readonly BufferedEvent[]): Promise<boolean> {
     const spill = this.#spill;
     if (spill === null) {
-      return;
+      return false;
     }
     try {
-      if (failed && this.#buffer.length > 0) {
-        const { written, dropped } = await spill.save(this.#buffer.snapshot());
+      if (events.length > 0) {
+        const { written, dropped } = await spill.save(events);
         this.#stats.spilledEvents = written;
         this.#stats.droppedSpillCap += dropped;
         this.#spillOnDisk = written > 0;
         if (dropped > 0) {
           this.#throttled("spill-cap", "warn", "metricsis: the spill file is full, the oldest events were left out of it");
         }
-      } else if (this.#spillOnDisk && (!failed || this.#buffer.length === 0)) {
+      } else if (this.#spillOnDisk) {
         await spill.clear();
         this.#stats.spilledEvents = 0;
         this.#spillOnDisk = false;
       }
+      return true;
     } catch (err) {
       this.#stats.spillErrors++;
       if (err instanceof ForeignSpillError) {
@@ -704,10 +754,11 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
           "metricsis: the spill file now belongs to another API key and was left as it is; " +
             "undelivered events of this client are kept in memory only. Give each key its own persistence.path",
         );
-        return;
+        return false;
       }
       // The error's text is not used: it names a path and a system call, not a cause the caller can act on.
       this.#throttled("spill-error", "warn", "metricsis: the spill file could not be written; undelivered events are in memory only");
+      return false;
     }
   }
 
@@ -772,13 +823,16 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
     }
     const budget = this.#buffer.length;
     let taken = 0;
-    const deferred: BufferedEvent[] = [];
-    const pending: BufferedEvent[][] = [];
-    let current: BufferedEvent[] = [];
+    // A closing client cut this flush short: what is left is shutdown()'s to send or save.
+    let cut = false;
+    const flight: Flight = { current: [], pending: [], deferred: [] };
+    const { pending, deferred } = flight;
+    this.#flight = flight;
     this.#stats.flushes++;
     const started = this._env.mono();
     try {
       for (;;) {
+        this.#stopIfClosed();
         if (pending.length === 0) {
           if (taken >= budget) {
             break;
@@ -789,6 +843,7 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
             );
           }
           if (interruptible && this.#closing) {
+            cut = true;
             break;
           }
           const probe = this.#clock.needsProbe(this._env.mono());
@@ -800,9 +855,9 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
           taken += batch.length;
           pending.push(batch);
         }
-        current = pending.shift() ?? [];
-        await this.#send(current, deadline, interruptible, result, deferred, pending);
-        current = [];
+        flight.current = pending.shift() ?? [];
+        await this.#send(flight.current, deadline, interruptible, result, deferred, pending);
+        flight.current = [];
       }
     } catch (caught) {
       // Anything that is not a deliberate stop is a fault in the SDK or in a custom
@@ -817,10 +872,8 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
           new MetricsisRetryableError({ code: "SDK_INTERNAL", message: "An internal error stopped the flush; the events stay in the buffer." }),
         );
       }
-      const leftover: BufferedEvent[] = [...deferred, ...current];
-      for (const chunk of pending) {
-        leftover.push(...chunk);
-      }
+      const leftover: BufferedEvent[] = [...deferred, ...flight.current, ...pending.flat()];
+      this.#flight = null;
       this.#requeue(leftover);
       result.requeued = leftover.length;
       result.pending = this.#buffer.length;
@@ -831,11 +884,14 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
       }
       return result;
     }
+    this.#flight = null;
     this.#requeue(deferred);
     result.requeued = deferred.length;
     result.pending = this.#buffer.length;
     this.#finishFlush(result, started);
-    await this.#afterFlush(deferred.length > 0);
+    if (!cut) {
+      await this.#afterFlush(deferred.length > 0);
+    }
     if (deferred.length > 0 && explicit) {
       throw new MetricsisRetryableError({
         code: "QUEUE_FULL",
@@ -843,6 +899,14 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
       });
     }
     return result;
+  }
+
+  /** A flush that outlived shutdown() sends nothing more: its events were already saved
+   * (or counted as lost) there. */
+  #stopIfClosed(): void {
+    if (this.#state === "closed") {
+      throw new Stop(new MetricsisRetryableError({ code: "SDK_CLOSED", message: "The client was closed before the flush finished." }));
+    }
   }
 
   /** The clock check: one GET /v1/time, no retries, no API key. The skew
@@ -1030,13 +1094,14 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
 
   /** Whether a 400 on the first single send is the device clock's fault.
    *
-   * The server either refuses the offset itself (more than 24 hours), or, when the
-   * clock runs ahead, refuses the event's time as too far in the future before it
-   * ever looks at the offset. In that second case the event's time is within bounds
-   * by the device's own clock, which is how it is told apart from an event whose time
-   * is bad on its own. */
+   * The platform corrects a clock of any offset today. An older one either refuses the
+   * offset itself (more than 24 hours), or, when the clock runs ahead, refuses the
+   * event's time as too far in the future before it ever looks at the offset. In that
+   * second case the event's time is within bounds by the device's own clock, which is how
+   * it is told apart from an event whose time is bad on its own. */
   #isClockFault(probe: BufferedEvent, decision: Decision): boolean {
-    if (decision.status !== 400) {
+    // Not a drop: a 400 without a code, which the platform did not write.
+    if (decision.status !== 400 || decision.action !== "drop") {
       return false;
     }
     if (decision.clockRefused) {
@@ -1061,6 +1126,7 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
       if (last.action !== "retry") {
         return last;
       }
+      this.#stopIfClosed();
       const delay = this._backoff(attempt);
       if (deadline !== null && this._env.mono() + delay >= deadline) {
         return last;
@@ -1081,6 +1147,7 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
   }
 
   async #attempt(path: string, body: Uint8Array, single: boolean, count: number, deadline: number | null): Promise<Decision> {
+    this.#stopIfClosed();
     const headers: Record<string, string> = {
       [contract.KEY_HEADER]: this.#key,
       "Content-Type": "application/json",
@@ -1421,20 +1488,22 @@ export class Metricsis extends EventEmitter<MetricsisEventMap> {
     } catch {
       // already logged and recorded by the state machine
     }
-    const leftover = this.#buffer.length;
-    if (leftover > 0) {
-      if (this.#spill !== null) {
-        await this.#afterFlush(true);
-      }
-      // Asked again: the save may have found the path taken by another key.
-      if (this.#spill !== null) {
-        this.#log.info(`metricsis: closed with ${leftover} undelivered event(s), kept in the spill file`);
+    // Closed before the save: from here a flush still waiting for an answer sends
+    // nothing more and leaves the file alone. The events it holds have no answer yet, so
+    // they are saved too; if the platform did take them, the repeat is a duplicate.
+    this.#state = "closed";
+    const flight = this.#flight;
+    const inFlight = flight === null ? [] : [...flight.deferred, ...flight.current, ...flight.pending.flat()];
+    const leftover = [...inFlight, ...this.#buffer.snapshot()];
+    if (leftover.length > 0) {
+      // False without a file, when the path was taken by another key, or on a failed write.
+      if (await this.#store(leftover)) {
+        this.#log.info(`metricsis: closed with ${leftover.length} undelivered event(s), kept in the spill file`);
       } else {
-        this.#stats.droppedOnClose += leftover;
-        this.#warn(`metricsis: closed with ${leftover} event(s) still undelivered`);
+        this.#stats.droppedOnClose += leftover.length;
+        this.#warn(`metricsis: closed with ${leftover.length} event(s) still undelivered`);
       }
     }
-    this.#state = "closed";
     LIVE.delete(this.#ref);
     if (this.#ownsTransport) {
       this.#transport.close?.();

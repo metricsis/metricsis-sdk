@@ -446,7 +446,7 @@ class FakePaho:
 
 def mqtt_transport(fake, **kwargs):
     transport = MQTTTransport("broker.example", 42, PROJECT, "pi-mq", **kwargs)
-    transport._ensure_connected = lambda: True
+    transport._ensure_connected = lambda *args: True
     transport._client = fake
     transport._connected.set()
     return transport
@@ -598,7 +598,7 @@ class MQTT(unittest.TestCase):
 
     def test_reconnect_delay_has_jitter_and_grows(self):
         transport = MQTTTransport("broker.example", 42, PROJECT, "pi-mq")
-        transport._connect = lambda: False
+        transport._connect = lambda *args: False
         now = [0.0]
         transport._monotonic = lambda: now[0]
         delays = []
@@ -635,7 +635,7 @@ class MQTT(unittest.TestCase):
 
         attempts = [0]
 
-        def connect():
+        def connect(*args):
             attempts[0] += 1
             transport._client = Dropping(accepts(attempts[0]))
             transport._connected.set()
@@ -709,7 +709,7 @@ class MQTT(unittest.TestCase):
             now[0] = max(now[0], transport._next_connect)
             transport.send(events, 0.0)
         self.assertEqual(transport._silent_drops, 3)
-        transport._connect = lambda: False  # the broker is gone
+        transport._connect = lambda *args: False  # the broker is gone
         now[0] = transport._next_connect
         self.assertEqual(transport.send(events, 0.0).error.code, "SDK_MQTT_UNAVAILABLE")
         self.assertEqual(transport.send(events, 0.0).error.code, "SDK_MQTT_UNAVAILABLE")  # while waiting
@@ -771,7 +771,55 @@ class MQTT(unittest.TestCase):
             self._connect_with(ConnectionRefusedError(111, "Connection refused"))
         self.assertIn("ConnectionRefusedError: [Errno 111] Connection refused", "\n".join(logs.output))
 
-    def _connect_with(self, error, **kwargs):
+    def test_a_ca_file_that_cannot_be_used_is_refused_at_the_start(self):
+        # It was read at the first connect: every send raised, with the events in hand.
+        folder = temp_dir(self)
+        empty = os.path.join(folder, "secret-name.pem")
+        with open(empty, "w", encoding="ascii") as handle:
+            handle.write("not a certificate: hunter2")
+        for path in (os.path.join(folder, "missing.pem"), empty):
+            with self.assertRaises(MetricsisConfigError) as ctx:
+                MQTTTransport("broker.example", 42, PROJECT, "pi", ca_certs=path)
+            self.assertIn("ca_certs", str(ctx.exception))
+            self.assertNotIn("hunter2", str(ctx.exception))
+
+    def test_a_queued_device_id_that_cannot_be_a_topic_does_not_hold_the_rest(self):
+        fake = FakePaho()
+        transport = mqtt_transport(fake)
+        events = [BufferedEvent("01ARZ3NDEKTSV4RRFFQ69G5FA%d" % i, "reading", device, 1.8e9, b"{}")
+                  for i, device in enumerate(("line/1", "pi-mq"))]
+        outcome = transport.send(events, 0.0)
+        self.assertEqual((outcome.delivered, [code for _, code, _ in outcome.dropped]), ([1], ["SDK_MQTT_DEVICE_ID"]))
+
+    def test_the_callers_deadline_bounds_the_connect_and_the_wait(self):
+        import ssl
+        transport, client = self._connect_with(ssl.SSLError(1, "unused"), left=lambda: 2.0, last=True)
+        self.assertEqual((client.connect_timeout, client.keepalive), (2.0, 2))
+        transport, client = self._connect_with(ssl.SSLError(1, "unused"))
+        self.assertEqual((client.connect_timeout, client.keepalive), (10.0, 60))
+
+    def test_a_forked_child_does_not_use_the_parents_connection(self):
+        class Socket:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        fake = FakePaho()
+        fake.disconnected = 0
+        fake.disconnect = lambda: setattr(fake, "disconnected", fake.disconnected + 1)
+        sock = Socket()
+        fake.socket = lambda: sock
+        transport = mqtt_transport(fake)
+        before = transport.client_id
+        transport.reset_after_fork()
+        transport.close()
+        self.assertTrue(sock.closed)
+        self.assertEqual(fake.disconnected, 0, "a DISCONNECT would end the parent's session")
+        self.assertIsNone(transport._client)
+        self.assertNotEqual(transport.client_id, before)
+
+    def _connect_with(self, error, left=None, last=False, **kwargs):
         """Runs one _connect against a paho stand-in whose connect raises error;
         returns the transport and the stand-in."""
         from metricsis_pi._secret import _Secret
@@ -793,6 +841,7 @@ class MQTT(unittest.TestCase):
                 self.context = context
 
             def connect(self, host, port, keepalive):
+                self.keepalive = keepalive
                 raise error
 
         made = []
@@ -806,7 +855,7 @@ class MQTT(unittest.TestCase):
         try:
             transport = MQTTTransport("broker.example", 42, PROJECT, "pi", **kwargs)
             transport.bind(_Secret(KEY), logging.getLogger("metricsis"))
-            self.assertFalse(transport._connect())
+            self.assertFalse(transport._connect(left, last))
         finally:
             mqtt_module.paho.Client = saved
         return transport, made[0]

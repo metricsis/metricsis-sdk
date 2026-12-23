@@ -9,7 +9,7 @@ import { ClockSync } from "../dist/esm/clock.js";
 import { validateConfig } from "../dist/esm/client.js";
 import * as contract from "../dist/esm/contract.js";
 import { checkEventTime, checkIdentity, encodePayload, EventValidationError, formatTime, isEventId, stampPayload } from "../dist/esm/event.js";
-import { classify, STATE_OF, STATUS_TABLE } from "../dist/esm/transport.js";
+import { classify, STATE_OF, STATUS_TABLE, WITHOUT_A_CODE } from "../dist/esm/transport.js";
 import { encodeUlid, UlidFactory } from "../dist/esm/ulid.js";
 import { VERSION } from "../dist/esm/version.js";
 import { CONTRACT, KEY, makeClient, VECTORS } from "./support.mjs";
@@ -98,6 +98,32 @@ describe("the constants match the contract", () => {
     assert.deepEqual(Object.keys(STATE_OF).sort(), Object.keys(CONTRACT.actions).sort());
     assert.deepEqual(CONTRACT.states, ["running", "paused_rate", "paused_plan", "halted", "closed"]);
     assert.deepEqual(CONTRACT.batch_error_codes, { VALIDATION_FAILED: "drop", INTERNAL_ERROR: "drop", QUEUE_FULL: "requeue" });
+  });
+
+  test("answers without a code", () => {
+    const { note, ...rule } = CONTRACT.answers_without_a_code;
+    assert.ok(note);
+    assert.deepEqual(rule, {
+      from_status: WITHOUT_A_CODE.from,
+      to_status: WITHOUT_A_CODE.to,
+      except: [...WITHOUT_A_CODE.except],
+      action: WITHOUT_A_CODE.action,
+      state: STATE_OF[WITHOUT_A_CODE.action],
+    });
+    for (let status = rule.from_status; status <= rule.to_status; status++) {
+      const got = classify(status, {}, encode("<html>"), true, 2);
+      assert.equal(got.code, `HTTP_${status}`);
+      if (rule.except.includes(status)) {
+        // These keep their row of the table, or its action for the status.
+        const row = CONTRACT.status_table.find((r) => r.status === status);
+        assert.deepEqual([got.action, got.state], [row.action, row.state], String(status));
+      } else {
+        assert.deepEqual([got.action, got.state], [rule.action, rule.state], String(status));
+      }
+    }
+    for (const status of [rule.from_status - 1, 307]) {
+      assert.equal(classify(status, {}, encode('{"error":{"code":"X"}}'), true, 1).action, "halt", "outside the rule");
+    }
   });
 
   test("the package version is the one the user agent and the session event carry", () => {

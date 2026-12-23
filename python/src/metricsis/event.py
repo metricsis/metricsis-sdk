@@ -101,9 +101,8 @@ def encode_payload(payload: Optional[Mapping[str, object]]) -> bytes:
 def stamp_payload(raw: bytes, seq: int, boot_id: str) -> bytes:
     """Appends the SDK's sequence number and boot id to an encoded payload.
 
-    Phase 10 reads them to find lost events (a gap in ``_seq``) and restarts (a
-    new ``_boot_id``). They go in as the last two keys, so the caller's own
-    structure is untouched.
+    They show lost events (a gap in ``_seq``) and restarts (a new ``_boot_id``).
+    They go in as the last two keys, so the caller's own structure is untouched.
     """
     suffix = b'"_seq":%d,"_boot_id":"%s"}' % (seq, boot_id.encode("ascii"))
     if raw == b"{}":

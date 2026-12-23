@@ -1,5 +1,6 @@
 """The disk queue: order, restart, the byte cap, torn writes and a killed writer."""
 
+import errno
 import json
 import os
 import random
@@ -75,6 +76,37 @@ class RecordFormat(unittest.TestCase):
         for line in (b"", b"null", b"[]", b'{"id":"x"}', b"\xff\xfe", b'{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",'
                      b'"type":"t","device":"d","time":true,"payload":{}}'):
             self.assertIsNone(decode_record(line), line)
+
+    BAD = (b'"type":"t","device":"d","time":1e17,"payload":{}}',
+           b'"type":"t","device":"d","time":-1e17,"payload":{}}',
+           b'"type":"t","device":"d","time":1e999,"payload":{}}',
+           b'"type":"t","device":"d","time":NaN,"payload":{}}',
+           b'"type":"t","device":"d","time":1' + b"0" * 400 + b',"payload":{}}',
+           b'"type":"t","device":"d","time":1.8e9,"payload":{"a":NaN}}',
+           b'"type":"t","device":"d","time":1.8e9,"payload":{"a":1e999}}',
+           b'"type":"t","device":"d","time":1.8e9,"payload":{"a":"\\ud800"}}',
+           b'"type":"t","device":"\\ud800","time":1.8e9,"payload":{}}',
+           b'"type":"t\\"x","device":"d","time":1.8e9,"payload":{}}',
+           b'"type":"t","device":"","time":1.8e9,"payload":{}}',
+           b'"type":"t","device":"d","time":1.8e9,"payload":{"a":' + b"[" * 200000 + b"]" * 200000 + b"}}")
+
+    def test_a_damaged_record_is_skipped_and_counted_never_raised(self):
+        folder = tempfile.mkdtemp(prefix="mts-q-")
+        self.addCleanup(shutil.rmtree, folder, True)
+        with open(os.path.join(folder, DATA_NAME), "wb") as handle:
+            for bad in self.BAD:
+                handle.write(b'{"id":"01ARZ3NDEKTSV4RRFFQ69G5FAV",' + bad + b"\n")
+            handle.write(encode_record(event(5)))
+        os.chmod(os.path.join(folder, DATA_NAME), 0o600)
+        queue = DiskQueue(folder)
+        self.addCleanup(queue.close)
+        self.assertEqual(numbers(drain(queue)), [5])
+        self.assertEqual(queue.corrupt_skipped, len(self.BAD))
+
+    def test_a_clock_that_starts_in_1970_is_not_damage(self):
+        for moment in (0.0, 12.5, -300 * 86400.0):
+            line = encode_record(BufferedEvent(_ULID.new(), "reading", "pi-1", moment, b"{}"))[:-1]
+            self.assertEqual(decode_record(line).time, moment)
 
 
 class QueueBehaviour(unittest.TestCase):
@@ -269,13 +301,65 @@ class QueueBehaviour(unittest.TestCase):
         DiskQueue(target).close()
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o700)
 
-    def test_an_existing_directory_is_tightened(self):
-        # makedirs(mode=0o700) leaves a directory that already exists as it was.
-        target = os.path.join(self.dir, "loose")
+    def test_an_existing_directory_is_never_changed(self):
+        # Others may read it (0755): they see the names, and the files are 0600.
+        target = os.path.join(self.dir, "shared")
         os.mkdir(target)
         os.chmod(target, 0o755)
-        DiskQueue(target).close()
-        self.assertEqual(os.stat(target).st_mode & 0o777, 0o700)
+        queue = DiskQueue(target)
+        queue.append([event(1), event(2)])
+        queue.commit(queue.peek(1, 1 << 30)[1])
+        queue.close()
+        self.assertEqual(os.stat(target).st_mode & 0o7777, 0o755)
+        names = os.listdir(target)
+        self.assertEqual(len(names), 3, names)
+        for name in names:
+            self.assertEqual(os.stat(os.path.join(target, name)).st_mode & 0o777, 0o600, name)
+
+    def test_a_directory_others_can_write_is_refused_and_left_alone(self):
+        for mode in (0o1777, 0o777, 0o775, 0o702):  # the first is /tmp's
+            with self.subTest(oct(mode)):
+                target = os.path.join(self.dir, "open-%o" % mode)
+                os.mkdir(target)
+                os.chmod(target, mode)
+                with self.assertRaises(QueueRefusedError) as ctx:
+                    DiskQueue(target)
+                self.assertIn("written by other users", str(ctx.exception))
+                self.assertEqual(os.stat(target).st_mode & 0o7777, mode)
+                self.assertEqual(os.listdir(target), [])
+
+    def test_an_append_that_fails_leaves_the_queue_as_it_was(self):
+        queue = self.open()
+        queue.append([event(1)])
+        path = os.path.join(self.dir, DATA_NAME)
+        before = os.path.getsize(path)
+        real = os.fsync
+
+        def full(fd):
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        os.fsync = full
+        try:
+            with self.assertRaises(OSError):
+                queue.append([event(2), event(3)])
+        finally:
+            os.fsync = real
+        self.assertEqual((os.path.getsize(path), len(queue)), (before, 1))
+        queue.append([event(4)])
+        self.assertEqual(numbers(drain(queue)), [1, 4])
+        self.assertEqual(queue.corrupt_skipped, 0)
+
+    def test_an_offset_taken_before_a_compaction_never_skips_later_events(self):
+        queue = self.open(max_bytes=4096)
+        queue.append([event(n) for n in range(10)])
+        batch, offset = queue.peek(5, 1 << 30)
+        first = numbers(batch)
+        # Over the cap: the oldest go, and committing the last of them starts a new file.
+        queue.commit(queue.peek(1000, 1 << 30)[1])
+        queue.append([event(n) for n in range(100, 110)])
+        queue.commit(offset)
+        self.assertEqual(first, [0, 1, 2, 3, 4])
+        self.assertEqual(numbers(drain(queue)), list(range(100, 110)))
 
     def test_the_files_are_private_whatever_the_umask(self):
         old = os.umask(0o022)

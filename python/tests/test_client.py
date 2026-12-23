@@ -581,6 +581,45 @@ class Closing(unittest.TestCase):
         self.assertEqual(client.stats()["dropped_on_close"], 4)
         self.assertEqual(client.state, "closed")
 
+    def test_a_thread_the_system_would_not_start_is_tried_again_and_close_still_works(self):
+        import threading
+        transport = ScriptedTransport()
+        client = make_client(transport, background=True, session_start_event=False, flush_interval=3600)
+        start = threading.Thread.start
+
+        def refused(thread):
+            raise RuntimeError("can't start new thread")
+
+        threading.Thread.start = refused
+        try:
+            with self.assertLogs("metricsis", level="ERROR"):
+                self.assertIsNotNone(client.track("reading", "dev-1"), "the event is buffered, so it has an id")
+            self.assertIsNone(client._thread)
+            self.assertEqual(client.stats()["buffered"], 1)
+        finally:
+            threading.Thread.start = start
+        client.track("reading", "dev-1")
+        self.assertTrue(client._thread.is_alive(), "the next track() starts it")
+        client.close()
+        self.assertEqual(len(transport.events_sent()), 2)
+
+    def test_close_sends_when_the_thread_never_started(self):
+        import threading
+        transport = ScriptedTransport()
+        client = make_client(transport, background=True, session_start_event=False)
+        start = threading.Thread.start
+
+        def refused(thread):
+            raise RuntimeError("can't start new thread")
+
+        threading.Thread.start = refused
+        try:
+            client.track("reading", "dev-1")
+            client.close()
+        finally:
+            threading.Thread.start = start
+        self.assertEqual((client.state, len(transport.events_sent())), ("closed", 1))
+
     def test_close_does_not_hang_on_a_stuck_flush_lock(self):
         client = make_client(ScriptedTransport(), close_timeout=0.3)
         track_n(client, 2)
