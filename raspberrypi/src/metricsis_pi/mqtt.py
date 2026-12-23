@@ -59,10 +59,10 @@ except ImportError:  # pragma: no cover - exercised by the import test
 
 DEFAULT_TLS_PORT = 8883
 DEFAULT_PLAIN_PORT = 1883
-# Reconnect delay: from 1 second doubling to 2 minutes, each drawn uniformly
+# Reconnect delay: from 1 second doubling to 1 minute, each drawn uniformly
 # between half and one and a half times the step (the contract's jitter).
 _RECONNECT_MIN = 1.0
-_RECONNECT_MAX = 120.0
+_RECONNECT_MAX = 60.0
 # CONNACK codes that mean the credentials were refused: MQTT 3.1.1 return codes
 # 4 and 5, and the MQTT 5 reason codes paho maps them to.
 _AUTH_REFUSED = {4, 5, 0x86, 0x87, 0x8C}
@@ -195,6 +195,13 @@ class MQTTTransport:
     def check_device(self, device_id: str) -> None:
         """Raises TopicError when an event's device id cannot be a topic segment."""
         check_device_id(device_id)
+
+    def retry_at(self) -> Optional[float]:
+        """When the next connect is allowed, on the monotonic clock; None while
+        connected. The client waits for this instead of a backoff of its own: with
+        two delays an attempt inside this one counted as another failure, and the
+        client was still asleep long after the broker was back."""
+        return None if self._connected.is_set() else self._next_connect
 
     def send(self, events: List[BufferedEvent], offset_seconds: float,
              left: Optional[Callable[[], float]] = None, last: bool = False) -> SendOutcome:
@@ -358,7 +365,9 @@ class MQTTTransport:
         if self._closed:
             return False
         now = self._monotonic()
-        if now < self._next_connect:
+        # close() has one attempt left, so it does not wait for the delay. A broker
+        # that takes connections and drops the publish is still left alone.
+        if now < self._next_connect and not (last and self._silent_drops == 0):
             return False
         self._drop_connection()
         ok = self._connect(left, last)

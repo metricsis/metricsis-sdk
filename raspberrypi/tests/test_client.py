@@ -608,7 +608,54 @@ class MQTT(unittest.TestCase):
             delays.append(transport._next_connect - now[0])
             now[0] = transport._next_connect
         self.assertEqual(delays[:3], [0.5, 3.0, 4.0])  # 1 x 0.5, 2 x 1.5, 4 x 1.0
-        self.assertEqual(delays[-1], 120.0)  # capped at two minutes
+        self.assertEqual(delays[-1], 60.0)  # capped at one minute
+
+    def _outage(self, **options):
+        """A client whose broker is unreachable until ``down[0]`` is False."""
+        fake, down = FakePaho(), [True]
+        transport = MQTTTransport("broker.example", 42, PROJECT, "pi-mq")
+
+        def connect(*args):
+            if down[0]:
+                return False
+            transport._client = fake
+            transport._connected.set()
+            return True
+
+        transport._connect = connect
+        client = make_client(transport=transport, device_id=None, session_start_event=False, clock_check=False,
+                             **options)
+        transport._monotonic = client._monotonic
+        transport._random = lambda: 0.5
+        return client, transport, fake, down
+
+    def test_an_outage_has_one_delay_not_two(self):
+        # The client's own backoff on top of the transport's kept it asleep for
+        # half a minute after a 12 second outage.
+        client, transport, fake, down = self._outage()
+        client.track("reading", {"n": 1})
+        for expected in (1.0, 2.0, 4.0, 8.0):
+            # The second and third attempt fall inside the delay and change nothing.
+            for _ in range(3):
+                with self.assertRaises(MetricsisRetryableError):
+                    client.flush()
+                self.assertEqual(client._resume_at - client.clock.mono, expected)
+            client.clock.advance(expected)
+            self.assertTrue(client._sendable())
+        down[0] = False
+        client.flush()
+        self.assertEqual(client.stats()["handed_to_broker"], 1)
+        client.close()
+
+    def test_close_right_after_an_outage_still_sends(self):
+        client, transport, fake, down = self._outage()
+        client.track("reading", {"n": 1})
+        with self.assertRaises(MetricsisRetryableError):
+            client.flush()
+        down[0] = False
+        client.close()  # inside the reconnect delay
+        self.assertEqual(len(fake.published), 1)
+        self.assertEqual(client.stats()["handed_to_broker"], 1)
 
     def _dropping_broker(self, accepts=lambda attempt: False):
         """A transport whose broker always takes the CONNECT and, on the

@@ -452,7 +452,7 @@ class DeviceClient:
         left = 0
         if self._acquire_flush(deadline):
             try:
-                if budget > 0 and self._sendable():
+                if budget > 0:
                     self._drain(deadline, explicit=False, last=True)
             except Exception:  # noqa: BLE001 - closing must always finish
                 self._count("internal_errors")
@@ -640,10 +640,10 @@ class DeviceClient:
         deadline passes, which also cuts a request under way. ``last`` is
         close()'s own attempt. Holds the flush lock."""
         result = FlushResult()
-        # A caller's flush() does not wait out a backoff (it asked for an
-        # attempt now), but it does respect a pause the platform asked for.
+        # A caller's flush() and close()'s last attempt do not wait out a backoff
+        # (the link may be back), but they do respect a pause the platform asked for.
         backing_off = self._failures > 0 and self._state == "running"
-        if not self._sendable() and not (explicit and backing_off):
+        if not self._sendable() and not ((explicit or last) and backing_off):
             result.pending = self._pending()
             return result
         if self._state in ("paused_rate", "paused_plan"):
@@ -805,6 +805,10 @@ class DeviceClient:
         step = min(contract.BACKOFF_SECONDS[0] * (2 ** (self._failures - 1)), _MAX_RETRY_WAIT)
         self._resume_at = self._monotonic() + step * (contract.JITTER_LOW
                                                       + (contract.JITTER_HIGH - contract.JITTER_LOW) * self._random())
+        reconnect = self._mqtt.retry_at() if self._mqtt is not None else None
+        if reconnect is not None:
+            # Not connected: the transport's reconnect delay is the only one.
+            self._resume_at = reconnect
         if error is not None:
             self._last_error = error
             self._throttled("send-failed", logging.WARNING,

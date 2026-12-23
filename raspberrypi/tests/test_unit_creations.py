@@ -113,7 +113,7 @@ class TheClient(unittest.TestCase):
         self.addCleanup(shutil.rmtree, queue, True)
         first, _, _ = self.make(queue_dir=queue, background=False)
         poster_down = first._http._poster
-        poster_down.script.append(network_down())
+        poster_down.script.extend([network_down(), network_down()])  # flush() and close()'s last attempt
         sent = first.track("barcode_scan", {"i": 1})
         with self.assertRaises(MetricsisRetryableError):
             first.flush()

@@ -362,7 +362,7 @@ client = DeviceClient("mts_k_...", transport=transport, queue_dir="queue")
   The broker's host name must still match its certificate. Turning
   verification off (`CERT_NONE`) sends the key to whoever answers.
 - A dropped connection is reconnected with the same jittered backoff as a
-  failed send, up to two minutes apart. A connection counts as working only
+  failed send, up to one minute apart (one and a half with the jitter). A connection counts as working only
   once the broker has confirmed a message, so a broker that takes the
   connection and drops every publish is reconnected with the growing delay
   too, also when the program calls `flush()` often.
